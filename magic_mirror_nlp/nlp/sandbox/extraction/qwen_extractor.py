@@ -12,8 +12,12 @@ try:
 except ImportError:
     spacy_nlp = None
 
+import sandbox.config as _sb_config
 from sandbox.extraction.base_extractor import BaseExtractor
 from sandbox.config import DEFAULT_OLLAMA_MODEL, SCHEMA_PATH, RUNTIME_OUTPUTS_DIR, SANDBOX_OUTPUTS_DIR
+
+_ORIG_RUNTIME_OUTPUTS_DIR = RUNTIME_OUTPUTS_DIR
+_ORIG_SANDBOX_OUTPUTS_DIR = SANDBOX_OUTPUTS_DIR
 
 class QwenExtractor(BaseExtractor):
     def __init__(self, model_name: str = DEFAULT_OLLAMA_MODEL):
@@ -145,6 +149,7 @@ Intent Guidelines & Few-Shot Examples:
             "right hand": "speaker's physical right hand",
             "palm": "speaker's palm surface",
             "hand": "speaker's hand",
+            "head": "speaker's head",
             "wrist": "speaker's wrist",
             "finger": "speaker's finger",
             "desk": "physical desk surface",
@@ -158,11 +163,13 @@ Intent Guidelines & Few-Shot Examples:
                 break
                 
         # Find non-anchor virtual or target entities
-        anchor_words = ["hand", "palm", "wrist", "finger", "desk", "table"]
+        anchor_words = ["hand", "palm", "wrist", "finger", "desk", "table", "head"]
         target_entities = [
             e.get("name", e.get("id", "object")) 
             for e in entities 
-            if isinstance(e, dict) and not any(bw in str(e.get("name", "")).lower() for bw in anchor_words)
+            if isinstance(e, dict)
+            and str(e.get("class", "")).lower() != "spatial_anchor"
+            and not any(bw in str(e.get("name", "")).lower() for bw in anchor_words)
         ]
         target_name = target_entities[0] if target_entities else "visual asset"
         
@@ -239,11 +246,27 @@ Intent Guidelines & Few-Shot Examples:
         entities = graph.get("entities", []) if isinstance(graph, dict) else []
         state = previous.get("explanation_state", {}) if isinstance(previous, dict) else {}
         active = str(state.get("active_concept", "")).strip().lower() if isinstance(state, dict) else ""
-        anchor_terms = ("hand", "palm", "wrist", "finger", "desk", "table", "surface")
+        anchor_terms = ("hand", "palm", "wrist", "finger", "desk", "table", "surface", "head")
         candidates = [e for e in entities if isinstance(e, dict) and e.get("id")]
-        target = next((e for e in candidates if active in (str(e.get("id", "")).lower(), str(e.get("name", "")).lower())), None)
+        target = next(
+            (
+                e for e in candidates
+                if active
+                and active in (str(e.get("id", "")).lower(), str(e.get("name", "")).lower())
+                and str(e.get("class", "")).lower() != "spatial_anchor"
+                and not any(term in str(e.get("name", "")).lower() for term in anchor_terms)
+            ),
+            None,
+        )
         if target is None:
-            target = next((e for e in candidates if not any(term in str(e.get("name", "")).lower() for term in anchor_terms)), None)
+            target = next(
+                (
+                    e for e in candidates
+                    if str(e.get("class", "")).lower() != "spatial_anchor"
+                    and not any(term in str(e.get("name", "")).lower() for term in anchor_terms)
+                ),
+                None,
+            )
         if target:
             resolutions = result_dict.setdefault("coreference_resolutions", [])
             if not isinstance(resolutions, list):
@@ -299,7 +322,22 @@ Intent Guidelines & Few-Shot Examples:
                 if not any(isinstance(r, dict) and r.get("subject") == entity["id"] and r.get("predicate") == "color" and r.get("object") == color_entity["id"] for r in relationships):
                     relationships.append({"subject": entity["id"], "predicate": "color", "object": color_entity["id"], "type": "property"})
 
-    def extract(self, current_text: str, context_text: str, is_partial: bool) -> tuple[dict, float]:
+    def warmup(self) -> bool:
+        """Preload the local Ollama model and compile schema grammar; non-fatal if offline."""
+        try:
+            ollama.chat(
+                model=self.model_name,
+                messages=[{"role": "user", "content": "{}"}],
+                format=self.schema_dict,
+                options={"temperature": 0.0, "num_predict": 1},
+                keep_alive="30m",
+            )
+            return True
+        except Exception as exc:
+            print(f"[QwenExtractor] Warmup skipped (Ollama unavailable): {exc}")
+            return False
+
+    def extract(self, current_text: str, context_text: str, is_partial: bool, num_predict: int | None = None) -> tuple[dict, float]:
         """
         Extract semantic meaning from the text using the local Ollama Qwen model.
         
@@ -307,6 +345,7 @@ Intent Guidelines & Few-Shot Examples:
             current_text: The current sentence or transcript chunk.
             context_text: The rolling history of the conversation for coreference and state.
             is_partial: Whether this is a partial stream or a complete sentence.
+            num_predict: Optional explicit token cap override.
             
         Returns:
             A tuple of (output_dict, latency_in_seconds) where output_dict matches nlp_schema.json.
@@ -322,7 +361,16 @@ CURRENT TEXT TO PROCESS:
 
         # Keep JSON generation bounded while allowing space for multi-entity utterances.
         clauses = current_text.count(',') + current_text.count(';') + current_text.count('...')
-        adaptive_num_predict = 384
+        if num_predict is not None:
+            adaptive_num_predict = num_predict
+        elif (
+            clauses >= 1
+            or len(current_text.split()) >= 9
+            or re.search(r"\b(and|then|but)\b", current_text, re.IGNORECASE)
+        ):
+            adaptive_num_predict = 384
+        else:
+            adaptive_num_predict = 224
 
         try:
             try:
@@ -514,7 +562,7 @@ CURRENT TEXT TO PROCESS:
                 _spatial_anchor_re = re.compile(
                     r'\b(on|in|above|below|near|behind|in front of|next to|beside|over|under)'
                     r'\s+(my|the|a|an|your|his|her|their)?\s*'
-                    r'(hand|palm|wrist|finger|fingers|arm|desk|table|surface|floor|wall|screen)\b',
+                    r'(hand|palm|wrist|finger|fingers|arm|head|desk|table|surface|floor|wall|screen)\b',
                     re.IGNORECASE,
                 )
                 # Filler verbs that must not be treated as noun heads in the regex path
@@ -529,7 +577,7 @@ CURRENT TEXT TO PROCESS:
                     for chunk in doc.noun_chunks:
                         # Reject chunks whose head is a spatial/anchor anchor word
                         head_lower = chunk.root.text.lower()
-                        if head_lower in {"hand", "palm", "wrist", "finger", "desk", "table", "surface"}:
+                        if head_lower in {"hand", "palm", "wrist", "finger", "desk", "table", "surface", "head"}:
                             continue
                         # Reject if the chunk text matches the spatial anchor pattern
                         if _spatial_anchor_re.search(chunk.text):
@@ -537,7 +585,7 @@ CURRENT TEXT TO PROCESS:
                         candidates.append(chunk.text)
                     for token in doc:
                         if token.pos_ in ("NOUN", "PROPN"):
-                            if token.lower_ not in {"hand", "palm", "wrist", "finger", "desk", "table", "surface"}:
+                            if token.lower_ not in {"hand", "palm", "wrist", "finger", "desk", "table", "surface", "head"}:
                                 candidates.append(token.text)
                 else:
                     # Regex-only fallback: extract bare noun phrases (1-3 words) preceded by an article
@@ -561,7 +609,7 @@ CURRENT TEXT TO PROCESS:
                 stop_words = {
                     "it", "this", "that", "they", "he", "she", "we", "i", "you", "a", "an", "the",
                     "some", "any", "my", "your", "his", "her", "their", "there", "here",
-                    "hand", "palm", "wrist", "finger", "desk", "table", "surface",
+                    "hand", "palm", "wrist", "finger", "desk", "table", "surface", "head",
                     "imagine", "visualize", "show", "me", "see", "look", "put", "place", "move", "now",
                     "on", "in", "at", "of", "with", "by", "for", "to", "from", "up", "down",
                 }
@@ -657,11 +705,24 @@ CURRENT TEXT TO PROCESS:
                 if "current_topic" not in result_dict["explanation_state"]:
                     result_dict["explanation_state"]["current_topic"] = "general"
                 
-                # If active_concept is generic or missing, bind to the primary entity
-                curr_concept = result_dict["explanation_state"].get("active_concept", "")
-                if not curr_concept or curr_concept in ("statement", "general", "unknown", "none"):
+                # If active_concept is generic, missing, or an anchor noun, bind to the primary non-anchor entity
+                _anchor_concepts = {"hand", "palm", "wrist", "finger", "desk", "table", "surface", "head"}
+                curr_concept = str(result_dict["explanation_state"].get("active_concept", "")).strip()
+                if not curr_concept or curr_concept.lower() in ("statement", "general", "unknown", "none") or curr_concept.lower() in _anchor_concepts:
                     ents = result_dict["semantic_graph"].get("entities", [])
-                    if ents and isinstance(ents[0], dict) and ents[0].get("name"):
+                    non_anchor = next(
+                        (
+                            e for e in ents
+                            if isinstance(e, dict)
+                            and e.get("name")
+                            and str(e.get("class", "")).lower() not in {"spatial_anchor", "attribute"}
+                            and str(e.get("name", "")).strip().lower() not in _anchor_concepts
+                        ),
+                        None,
+                    )
+                    if non_anchor is not None:
+                        result_dict["explanation_state"]["active_concept"] = non_anchor["name"]
+                    elif ents and isinstance(ents[0], dict) and ents[0].get("name"):
                         result_dict["explanation_state"]["active_concept"] = ents[0]["name"]
                     else:
                         result_dict["explanation_state"]["active_concept"] = "concept"
@@ -693,7 +754,17 @@ CURRENT TEXT TO PROCESS:
         """Persists the latest NLP state to the runtime_outputs directory."""
         target_state = state_dict if state_dict is not None else self.current_state
         filename = "nlp_state_latest.json"
-        for d in [RUNTIME_OUTPUTS_DIR, SANDBOX_OUTPUTS_DIR]:
+        rt_dir = (
+            RUNTIME_OUTPUTS_DIR
+            if RUNTIME_OUTPUTS_DIR != _ORIG_RUNTIME_OUTPUTS_DIR
+            else getattr(_sb_config, "RUNTIME_OUTPUTS_DIR", RUNTIME_OUTPUTS_DIR)
+        )
+        sb_dir = (
+            SANDBOX_OUTPUTS_DIR
+            if SANDBOX_OUTPUTS_DIR != _ORIG_SANDBOX_OUTPUTS_DIR
+            else getattr(_sb_config, "SANDBOX_OUTPUTS_DIR", SANDBOX_OUTPUTS_DIR)
+        )
+        for d in [rt_dir, sb_dir]:
             try:
                 os.makedirs(d, exist_ok=True)
                 filepath = os.path.join(d, filename)
@@ -703,9 +774,22 @@ CURRENT TEXT TO PROCESS:
                 print(f"Warning: could not save state to {d}: {e}")
 
     def _process_loop(self, nlp_queue: queue.Queue, ui_queue: queue.Queue):
+        self.warmup()
         while self.is_running:
             try:
                 task = nlp_queue.get(timeout=0.5)
+                coalesced = 0
+                while True:
+                    try:
+                        newer = nlp_queue.get_nowait()
+                        if newer and newer.get("text"):
+                            task = newer
+                            coalesced += 1
+                    except queue.Empty:
+                        break
+                if coalesced:
+                    print(f"[QwenExtractor] Coalesced {coalesced} stale queued utterance(s); processing latest.")
+
                 text = task.get("text", "")
                 queue_wait_ms = ((time.perf_counter_ns() - task["enqueued_ns"]) / 1_000_000.0
                                  if task.get("enqueued_ns") else None)
@@ -731,4 +815,4 @@ CURRENT TEXT TO PROCESS:
             except queue.Empty:
                 continue
             except Exception as e:
-                pass
+                print(f"[QwenExtractor] Error in processing loop: {e}")

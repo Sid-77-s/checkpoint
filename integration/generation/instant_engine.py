@@ -2,8 +2,8 @@
 integration/generation/instant_engine.py — Instant, Zero-Cost, Local-First 3D Representation Engine.
 
 Enforces:
-1. Strict provider order: Cache -> Library -> Procedural 3D -> Domain Templates -> Generic Fallback -> Async Refinement.
-2. Ultra-low latency: Immediate synchronous construction (< 50 ms), zero neural generation stalls.
+1. Strict provider order: Active Visuals -> In-Memory Cache -> Local Library -> Procedural 3D -> Async Refinement.
+2. Ultra-low latency: Immediate synchronous construction (< 50 ms cold, < 1 ms warm), zero neural stalls.
 3. Zero-cost offline operation: Strictly forbids paid APIs, cloud services, and external subscriptions.
 4. Persistent Visual ID across CREATE, MOVE, UPDATE, ANIMATE.
 5. Version checks for stale asynchronous refinement task rejection.
@@ -13,15 +13,15 @@ from __future__ import annotations
 
 import concurrent.futures
 import logging
+import threading
 import time
 from pathlib import Path
 from typing import Callable, Dict, Optional, Tuple, Union
-import numpy as np
 
-from integration.generation.model3d import Model3D
 from integration.generation.animation_engine import AnimationConfig, AnimationEngine
 from integration.generation.asset_catalogue import LocalAssetPackResolver
 from integration.generation.asset_retrieval import Local3DAssetRetriever
+from integration.generation.model3d import Material3D, Mesh3D, Model3D, ModelNode3D
 from integration.generation.models_ordinary import OrdinaryObject3DBuilder
 from integration.generation.models_scientific import (
     build_atom_model,
@@ -49,7 +49,10 @@ class RepresentationUnavailableError(ValueError):
 
     def __init__(self, eligibility):
         self.eligibility = eligibility
-        super().__init__(f"Representation unavailable for '{eligibility.concept}': " + "; ".join(eligibility.validation_reasons))
+        super().__init__(
+            f"Representation unavailable for '{eligibility.concept}': "
+            + "; ".join(eligibility.validation_reasons)
+        )
 
 
 class RepresentationQualityError(ValueError):
@@ -58,6 +61,63 @@ class RepresentationQualityError(ValueError):
     def __init__(self, concept: str, result):
         self.result = result
         super().__init__(f"Visual quality rejected '{concept}': " + "; ".join(result.reasons))
+
+
+def _clone_model_sharing_geometry(template: Model3D, concept: str, visual_id: str, version: int) -> Model3D:
+    """Clones node hierarchy and materials while sharing immutable vertex/face numpy buffers zero-copy."""
+    def _clone_node(src: ModelNode3D) -> ModelNode3D:
+        cloned_mesh = None
+        if src.mesh is not None:
+            m = src.mesh
+            mat = Material3D(
+                diffuse_color=tuple(m.material.diffuse_color),
+                ambient_coeff=m.material.ambient_coeff,
+                diffuse_coeff=m.material.diffuse_coeff,
+                specular_coeff=m.material.specular_coeff,
+                shininess=m.material.shininess,
+                roughness=m.material.roughness,
+                metallic=m.material.metallic,
+                opacity=m.material.opacity,
+                wireframe=m.material.wireframe,
+                double_sided=m.material.double_sided,
+            )
+            cloned_mesh = Mesh3D(
+                vertices=m.vertices,
+                faces=m.faces,
+                normals=m.normals,
+                colors=m.colors,
+                material=mat,
+                name=m.name,
+            )
+            if hasattr(m, "_prim_cache_v2"):
+                setattr(cloned_mesh, "_prim_cache_v2", getattr(m, "_prim_cache_v2"))
+        dst = ModelNode3D(
+            name=src.name,
+            mesh=cloned_mesh,
+            position=src.position.copy(),
+            rotation=src.rotation.copy(),
+            scale=src.scale.copy(),
+            visible=src.visible,
+            metadata=dict(src.metadata),
+        )
+        for ch in src.children:
+            dst.add_child(_clone_node(ch))
+        return dst
+
+    base_fn = template.animation_fn
+    if getattr(base_fn, "_is_animation_engine_wrapper", False):
+        base_fn = None
+
+    return Model3D(
+        concept=concept,
+        root=_clone_node(template.root),
+        visual_id=visual_id,
+        version=version,
+        animation_fn=base_fn,
+        category=template.category,
+        description=template.description,
+        metadata=dict(template.metadata),
+    )
 
 
 class InstantRepresentationEngine:
@@ -101,12 +161,11 @@ class InstantRepresentationEngine:
         self.on_refinement_complete = on_refinement_complete
         self.animation_engine = AnimationEngine()
 
-        # In-memory asset cache and active visual tracking
+        self._lock = threading.RLock()
         self._cache: Dict[str, Model3D] = {}
-        self._active_visuals: Dict[str, Model3D] = {}  # visual_id -> Model3D
-        self._visual_versions: Dict[str, int] = {}     # visual_id -> current_version
+        self._active_visuals: Dict[str, Model3D] = {}
+        self._visual_versions: Dict[str, int] = {}
 
-        # Background thread pool for non-blocking local refinements
         self._refine_executor = concurrent.futures.ThreadPoolExecutor(
             max_workers=1,
             thread_name_prefix="3DRefineWorker",
@@ -128,8 +187,7 @@ class InstantRepresentationEngine:
     ) -> Tuple[Model3D, float]:
         """
         Retrieves or constructs a 3D model instantly.
-        Returns:
-            Tuple[Model3D, construction_latency_ms]
+        Order: 1. _active_visuals -> 2. _cache -> 3. Local Curated GLB -> 4. Procedural 3D.
         """
         t0 = time.perf_counter()
         key = self.normalize_key(concept)
@@ -137,130 +195,143 @@ class InstantRepresentationEngine:
             raise ValueError(f"Invalid concept: '{concept}'")
         v_id = visual_id or f"vis_{key}"
 
+        with self._lock:
+            # 1. Existing Active Representation check FIRST (same visual_id persistence)
+            if v_id in self._active_visuals:
+                existing = self._active_visuals[v_id]
+                if self.normalize_key(existing.concept) == key:
+                    self.animation_engine.register(v_id, existing)
+                    return existing, (time.perf_counter() - t0) * 1000.0
+
+            # 2. Warm In-Memory Cache check SECOND (avoids disk GLB reload on repeat/fresh visual_id)
+            if key in self._cache:
+                template = self._cache[key]
+                version = self._visual_versions.get(v_id, 0) + 1
+                self._visual_versions[v_id] = version
+                # If no active visual holds `template`, reuse directly; otherwise zero-copy clone
+                in_use = any(m is template for m in self._active_visuals.values())
+                if not in_use:
+                    template.visual_id = v_id
+                    template.version = version
+                    model_hit = template
+                else:
+                    model_hit = _clone_model_sharing_geometry(template, concept, v_id, version)
+                self._active_visuals[v_id] = model_hit
+                self.animation_engine.register(v_id, model_hit)
+                return model_hit, (time.perf_counter() - t0) * 1000.0
+
+        # 3. Validate concept & check local curated catalogue / GLB assets
         eligibility = validate_concept(concept)
         asset_required_concepts = {"planet.jupiter", "planet.earth", "atom.oxygen", "molecule.oxygen"}
+
+        lookup_terms = [concept]
+        if eligibility.identity is not None and eligibility.identity.canonical_id == "object.animal":
+            lookup_terms.append(eligibility.identity.subtype)
+
         indexed_exact = None
         if self.asset_retriever is not None:
-            try:
-                candidate = self.asset_retriever.resolve(concept)
-                if candidate is not None and int(candidate[1].get("match_rank", 99)) <= 1:
-                    indexed_exact = candidate
-            except Exception:
-                indexed_exact = None
-            if indexed_exact is not None and (not eligibility.available or eligibility.identity.canonical_id in asset_required_concepts):
-                from integration.generation.representation_planner import ConceptIdentity, RepresentationEligibility
-                identity = ConceptIdentity("asset." + "_".join(key.split()), "curated_asset", key,
-                                           (key,), ("exact catalogue name or alias match",))
-                eligibility = RepresentationEligibility(concept, identity, FidelityLevel.EXACT, 0.95,
-                                                        ("matched exact catalogue metadata",), True)
-        curated_exact = None
-        if self.asset_resolver is not None:
-            # Curated sidecars are an authoritative exact-identity source for custom concepts.
-            try:
-                curated = self.asset_resolver.resolve(concept)
-            except Exception:
-                curated = None
-            if curated is not None and (not eligibility.available or eligibility.identity.canonical_id in asset_required_concepts):
-                curated_exact = curated
+            for term in lookup_terms:
+                try:
+                    candidate = self.asset_retriever.resolve(term)
+                    if candidate is not None and int(candidate[1].get("match_rank", 99)) <= 1:
+                        indexed_exact = candidate
+                        break
+                except Exception:
+                    indexed_exact = None
+            if indexed_exact is not None and (
+                not eligibility.available or eligibility.identity.canonical_id in asset_required_concepts
+            ):
                 from integration.generation.representation_planner import ConceptIdentity, RepresentationEligibility
                 identity = ConceptIdentity(
-                    "asset." + "_".join(key.split()), "curated_asset", key,
-                    (key,), ("curated asset metadata name or alias matches the requested concept",),
+                    "asset." + "_".join(key.split()),
+                    "curated_asset",
+                    key,
+                    (key,),
+                    ("exact catalogue name or alias match",),
                 )
                 eligibility = RepresentationEligibility(
-                    concept, identity, FidelityLevel.EXACT, 0.95,
-                    ("matched exact curated asset metadata",), True,
+                    concept, identity, FidelityLevel.EXACT, 0.95, ("matched exact catalogue metadata",), True
                 )
+
+        curated_exact = None
+        if indexed_exact is None and self.asset_resolver is not None:
+            for term in lookup_terms:
+                try:
+                    curated = self.asset_resolver.resolve(term)
+                    if curated is not None:
+                        curated_exact = curated
+                        break
+                except Exception:
+                    curated_exact = None
+            if curated_exact is not None and (
+                not eligibility.available or eligibility.identity.canonical_id in asset_required_concepts
+            ):
+                from integration.generation.representation_planner import ConceptIdentity, RepresentationEligibility
+                identity = ConceptIdentity(
+                    "asset." + "_".join(key.split()),
+                    "curated_asset",
+                    key,
+                    (key,),
+                    ("curated asset metadata name or alias matches the requested concept",),
+                )
+                eligibility = RepresentationEligibility(
+                    concept, identity, FidelityLevel.EXACT, 0.95, ("matched exact curated asset metadata",), True
+                )
+
         if not eligibility.available:
             raise RepresentationUnavailableError(eligibility)
+
         canonical = eligibility.identity.canonical_id
-        # These templates currently describe a system or a generic chemistry model,
-        # so they cannot faithfully stand in for a single planet or oxygen species.
         if indexed_exact is None and curated_exact is None and canonical in asset_required_concepts:
-            raise RepresentationUnavailableError(type(eligibility)(
-                eligibility.concept, eligibility.identity, FidelityLevel.UNAVAILABLE, 0.0,
-                ("no exact single-entity template is available",), False))
+            raise RepresentationUnavailableError(
+                type(eligibility)(
+                    eligibility.concept,
+                    eligibility.identity,
+                    FidelityLevel.UNAVAILABLE,
+                    0.0,
+                    ("no exact single-entity template is available",),
+                    False,
+                )
+            )
 
         if indexed_exact is not None or curated_exact is not None:
             model, _metadata = indexed_exact or curated_exact
+            model.concept = concept
             self._apply_visual_quality(model, canonical, eligibility)
-            model.visual_id = v_id
-            model.version = self._visual_versions.get(v_id, 0) + 1
-            model.metadata.update({"canonical_concept_id": canonical, "entity_type": eligibility.identity.entity_type,
-                                   "entity_subtype": eligibility.identity.subtype, "aliases": list(eligibility.identity.aliases),
-                                   "required_features": list(eligibility.identity.distinguishing_features),
-                                   "representation_fidelity": eligibility.fidelity.value,
-                                   "representation_confidence": eligibility.confidence,
-                                   "validation_reasons": list(eligibility.validation_reasons)})
-            self._visual_versions[v_id] = model.version
-            self._cache[key] = model
-            self._active_visuals[v_id] = model
-            self.animation_engine.register(v_id, model)
+            with self._lock:
+                model.visual_id = v_id
+                model.version = self._visual_versions.get(v_id, 0) + 1
+                model.metadata.update({
+                    "canonical_concept_id": canonical,
+                    "entity_type": eligibility.identity.entity_type,
+                    "entity_subtype": eligibility.identity.subtype,
+                    "aliases": list(eligibility.identity.aliases),
+                    "required_features": list(eligibility.identity.distinguishing_features),
+                    "representation_fidelity": eligibility.fidelity.value,
+                    "representation_confidence": eligibility.confidence,
+                    "validation_reasons": list(eligibility.validation_reasons),
+                })
+                self._visual_versions[v_id] = model.version
+                self._cache[key] = _clone_model_sharing_geometry(model, concept, f"cache_{key}", 1)
+                self._active_visuals[v_id] = model
+                self.animation_engine.register(v_id, model)
             return model, (time.perf_counter() - t0) * 1000.0
-
-        # 1. Existing Active Representation check (MOVE / persistence)
-        if v_id in self._active_visuals:
-            existing = self._active_visuals[v_id]
-            if self.normalize_key(existing.concept) == key:
-                self.animation_engine.register(v_id, existing)
-                latency = (time.perf_counter() - t0) * 1000.0
-                return existing, latency
-
-        # 2. Local Asset Cache check (in-memory)
-        if key in self._cache:
-            model = self._cache[key]
-            model.visual_id = v_id
-            self._active_visuals[v_id] = model
-            self.animation_engine.register(v_id, model)
-            latency = (time.perf_counter() - t0) * 1000.0
-            logger.info("Instant 3D cache hit for '%s' in %.2f ms", key, latency)
-            return model, latency
-
-        # 3. Local Asset Retrieval Layer (Search indexed catalogue -> GLB Importer)
-        resolved = None
-        if self.asset_retriever is not None:
-            try:
-                resolved = self.asset_retriever.resolve(concept)
-                if resolved is not None and int(resolved[1].get("match_rank", 99)) > 1:
-                    logger.info("Rejected non-specific catalogue match for '%s'", key)
-                    resolved = None
-            except Exception as exc:
-                logger.warning("Local asset retriever failed for '%s': %s", key, exc)
-                resolved = None
-
-        if resolved is None and self.asset_resolver is not None:
-            try:
-                resolved = self.asset_resolver.resolve(concept)
-            except Exception as exc:
-                logger.warning("Local GLB asset load failed for '%s': %s", key, exc)
-                resolved = None
-        if resolved is not None:
-            local_disk_asset, _metadata = resolved
-            self._apply_visual_quality(local_disk_asset, canonical, eligibility)
-            local_disk_asset.visual_id = v_id
-            local_disk_asset.version = self._visual_versions.get(v_id, 0) + 1
-            self._visual_versions[v_id] = local_disk_asset.version
-            self._cache[key] = local_disk_asset
-            self._active_visuals[v_id] = local_disk_asset
-            self.animation_engine.register(v_id, local_disk_asset)
-            latency = (time.perf_counter() - t0) * 1000.0
-            logger.info("Loaded curated local GLB for '%s' in %.2f ms", key, latency)
-            return local_disk_asset, latency
 
         local_disk_asset = self.ordinary_builder.find_local_asset(key)
         if local_disk_asset is not None:
+            local_disk_asset.concept = concept
             self._apply_visual_quality(local_disk_asset, canonical, eligibility)
-            local_disk_asset.visual_id = v_id
-            self._cache[key] = local_disk_asset
-            self._active_visuals[v_id] = local_disk_asset
-            self.animation_engine.register(v_id, local_disk_asset)
-            latency = (time.perf_counter() - t0) * 1000.0
-            logger.info("Loaded local 3D file for '%s' in %.2f ms", key, latency)
-            return local_disk_asset, latency
+            with self._lock:
+                local_disk_asset.visual_id = v_id
+                local_disk_asset.version = self._visual_versions.get(v_id, 0) + 1
+                self._visual_versions[v_id] = local_disk_asset.version
+                self._cache[key] = _clone_model_sharing_geometry(local_disk_asset, concept, f"cache_{key}", 1)
+                self._active_visuals[v_id] = local_disk_asset
+                self.animation_engine.register(v_id, local_disk_asset)
+            return local_disk_asset, (time.perf_counter() - t0) * 1000.0
 
-        # 4. Representation Planner selection
+        # 4. Procedural 3D / Domain Template construction
         cat = RepresentationPlanner.select_category(concept, plan)
-
         model: Optional[Model3D] = None
         canonical_concept = eligibility.identity.subtype
 
@@ -268,37 +339,37 @@ class InstantRepresentationEngine:
             model = self._build_scientific_or_technical(canonical_concept, canonical_concept)
 
         if model is None:
-            # 5. Ordinary physical object or parametric 3D construction
             model = self.ordinary_builder.build_or_retrieve(canonical_concept)
 
+        model.concept = concept
         self._apply_visual_quality(model, canonical, eligibility)
 
-        model.metadata.update({
-            "canonical_concept_id": canonical,
-            "entity_type": eligibility.identity.entity_type,
-            "entity_subtype": eligibility.identity.subtype,
-            "aliases": list(eligibility.identity.aliases),
-            "required_features": list(eligibility.identity.distinguishing_features),
-            "representation_fidelity": eligibility.fidelity.value,
-            "representation_confidence": eligibility.confidence,
-            "validation_reasons": list(eligibility.validation_reasons),
-        })
-
-        model.visual_id = v_id
-        current_version = self._visual_versions.get(v_id, 0) + 1
-        model.version = current_version
-        self._visual_versions[v_id] = current_version
-
-        # Cache in memory
-        self._cache[key] = model
-        self._active_visuals[v_id] = model
-        self.animation_engine.register(v_id, model)
+        with self._lock:
+            model.metadata.update({
+                "canonical_concept_id": canonical,
+                "entity_type": eligibility.identity.entity_type,
+                "entity_subtype": eligibility.identity.subtype,
+                "aliases": list(eligibility.identity.aliases),
+                "required_features": list(eligibility.identity.distinguishing_features),
+                "representation_fidelity": eligibility.fidelity.value,
+                "representation_confidence": eligibility.confidence,
+                "validation_reasons": list(eligibility.validation_reasons),
+            })
+            model.visual_id = v_id
+            current_version = self._visual_versions.get(v_id, 0) + 1
+            model.version = current_version
+            self._visual_versions[v_id] = current_version
+            self._cache[key] = _clone_model_sharing_geometry(model, concept, f"cache_{key}", 1)
+            self._active_visuals[v_id] = model
+            self.animation_engine.register(v_id, model)
 
         latency = (time.perf_counter() - t0) * 1000.0
         logger.info("Constructed instant 3D model for '%s' [%s] in %.2f ms", key, cat.value, latency)
 
-        # 6. Dispatch optional local refinement in background
-        self._refine_executor.submit(self._run_async_refinement, v_id, key, current_version)
+        try:
+            self._refine_executor.submit(self._run_async_refinement, v_id, key, current_version)
+        except RuntimeError:
+            pass
 
         return model, latency
 
@@ -346,35 +417,35 @@ class InstantRepresentationEngine:
 
     def update_representation(self, visual_id: str, updates: dict) -> Optional[Model3D]:
         """Updates an existing active 3D representation in-place."""
-        model = self._active_visuals.get(visual_id)
-        if model is None:
-            return None
+        with self._lock:
+            model = self._active_visuals.get(visual_id)
+            if model is None:
+                return None
 
-        # Version bump
-        new_version = model.version + 1
-        model.version = new_version
-        self._visual_versions[visual_id] = new_version
+            with model._lock:
+                new_version = model.version + 1
+                model.version = new_version
+                self._visual_versions[visual_id] = new_version
 
-        # Apply spatial / component updates
-        if "scale" in updates and updates["scale"] is not None:
-            s = float(updates["scale"])
-            model.root.scale[:] = [s, s, s]
-        if "position" in updates and updates["position"] is not None:
-            model.root.position[:] = updates["position"][:3]
-        if "color" in updates and updates["color"] is not None:
-            for mesh, _ in model.get_all_meshes_with_transforms():
-                mesh.material.diffuse_color = updates["color"]
+                if "scale" in updates and updates["scale"] is not None:
+                    s = float(updates["scale"])
+                    model.root.scale[:] = [s, s, s]
+                if "position" in updates and updates["position"] is not None:
+                    model.root.position[:] = updates["position"][:3]
+                if "color" in updates and updates["color"] is not None:
+                    for mesh in model.get_meshes():
+                        mesh.material.diffuse_color = updates["color"]
 
-        self.animation_engine.rebase(visual_id)
-
-        return model
+            self.animation_engine.rebase(visual_id)
+            return model
 
     def animate_representation(self, visual_id: str, config: AnimationConfig, request_id: Optional[str] = None) -> str:
-        model = self._active_visuals.get(visual_id)
-        if model is None:
-            raise ValueError(f"No active representation for visual_id '{visual_id}'")
-        self.animation_engine.register(visual_id, model)
-        return self.animation_engine.start(visual_id, config, request_id=request_id)
+        with self._lock:
+            model = self._active_visuals.get(visual_id)
+            if model is None:
+                raise ValueError(f"No active representation for visual_id '{visual_id}'")
+            self.animation_engine.register(visual_id, model)
+            return self.animation_engine.start(visual_id, config, model_3d=model, request_id=request_id)
 
     def pause_animation(self, visual_id: str, track_id: Optional[str] = None) -> bool:
         return self.animation_engine.pause(visual_id, track_id)
@@ -393,28 +464,25 @@ class InstantRepresentationEngine:
 
     def remove_representation(self, visual_id: str) -> None:
         """Removes a visual from active scene tracking."""
-        self.animation_engine.unregister(visual_id)
-        if visual_id in self._active_visuals:
-            del self._active_visuals[visual_id]
+        with self._lock:
+            self.animation_engine.unregister(visual_id)
+            self._active_visuals.pop(visual_id, None)
 
     def _run_async_refinement(self, visual_id: str, key: str, task_version: int) -> None:
         """Background thread refining model materials and geometry without blocking main loop."""
-        time.sleep(0.08)  # Simulate local detail pass (e.g. normal calculation, beveling)
-        current_version = self._visual_versions.get(visual_id)
+        time.sleep(0.08)
+        with self._lock:
+            current_version = self._visual_versions.get(visual_id)
+            if current_version != task_version:
+                return
+            model = self._active_visuals.get(visual_id)
+            if model is None:
+                return
 
-        # Stale task rejection: if representation has been updated or removed, abort
-        if current_version != task_version:
-            logger.debug("Rejected stale refinement task for visual_id '%s' (task_v=%d, cur_v=%s)", visual_id, task_version, current_version)
-            return
-
-        model = self._active_visuals.get(visual_id)
-        if model is None:
-            return
-
-        # Refine: enhance material specular highlights and smooth normals
-        for mesh, _ in model.get_all_meshes_with_transforms():
-            mesh.material.specular_coeff = min(0.6, mesh.material.specular_coeff + 0.15)
-            mesh.material.shininess = 32.0
+        with model._lock:
+            for mesh in model.get_meshes():
+                mesh.material.specular_coeff = min(0.6, mesh.material.specular_coeff + 0.15)
+                mesh.material.shininess = 32.0
 
         if self.on_refinement_complete:
             try:
@@ -423,6 +491,6 @@ class InstantRepresentationEngine:
                 pass
 
     def shutdown(self) -> None:
-        self.animation_engine.shutdown()
-        self._refine_executor.shutdown(wait=False)
-
+        with self._lock:
+            self.animation_engine.shutdown()
+            self._refine_executor.shutdown(wait=False)

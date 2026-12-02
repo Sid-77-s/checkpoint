@@ -1,36 +1,28 @@
 {
-  "timestamp": 1795354403,
+  "timestamp": 1796143518,
   "is_partial": false,
-  "text_segment": "This is a chair.",
+  "text_segment": "Stop spinning.",
   "speaker_activity": [
     {
-      "intent": "explaining",
+      "intent": "questioning",
       "confidence": 1
+    },
+    {
+      "intent": "comparing",
+      "confidence": 0.8
     }
   ],
   "semantic_graph": {
-    "entities": [
-      {
-        "id": "chair",
-        "name": "chair",
-        "class": "object",
-        "status": "new_explicit"
-      }
-    ],
+    "entities": [],
     "relationships": [],
     "quantities": []
   },
   "explicit_information": [],
   "inferred_information": [],
-  "coreference_resolutions": [
-    {
-      "text_reference": "This",
-      "resolved_entity": "disappele"
-    }
-  ],
+  "coreference_resolutions": [],
   "explanation_state": {
     "current_topic": "",
-    "active_concept": "chair",
+    "active_concept": "concept",
     "recent_entities": []
   }
 }

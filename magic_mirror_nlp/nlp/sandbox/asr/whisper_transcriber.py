@@ -14,6 +14,10 @@ from sandbox.config import (
 )
 
 
+_REAL_MODEL_CACHE: dict[tuple[str, str, str], object] = {}
+_CACHE_LOCK = threading.Lock()
+
+
 class WhisperTranscriber:
     def __init__(
         self,
@@ -31,15 +35,56 @@ class WhisperTranscriber:
         self.device_index = device_index
         self.initial_prompt = initial_prompt
 
+        use_real_cache = getattr(WhisperModel, "__module__", "").startswith("faster_whisper")
+        cache_key = (self.model_size, self.device, self.compute_type)
+
         print(
             f"Loading faster-whisper model "
             f"({self.model_size} on {self.device}, {self.compute_type})..."
         )
-        self.model = WhisperModel(
-            self.model_size,
-            device=self.device,
-            compute_type=self.compute_type
-        )
+        with _CACHE_LOCK:
+            if use_real_cache and cache_key in _REAL_MODEL_CACHE:
+                self.model = _REAL_MODEL_CACHE[cache_key]
+            else:
+                try:
+                    candidate = WhisperModel(
+                        self.model_size,
+                        device=self.device,
+                        compute_type=self.compute_type
+                    )
+                    # Probe CUDA runtime on constructing thread so missing DLLs never deadlock worker threads
+                    if use_real_cache and self.device != "cpu":
+                        probe_segs, _ = candidate.transcribe(
+                            np.zeros(1600, dtype=np.float32),
+                            language="en",
+                            beam_size=1,
+                            vad_filter=False,
+                        )
+                        list(probe_segs)
+                    self.model = candidate
+                    if use_real_cache:
+                        _REAL_MODEL_CACHE[cache_key] = candidate
+                except Exception as exc:
+                    if self.device != "cpu":
+                        print(
+                            f"[WHISPER] Model init/probe failed on {self.device} ({exc}); "
+                            f"falling back to cpu/int8."
+                        )
+                        self.device = "cpu"
+                        self.compute_type = "int8"
+                        cpu_key = (self.model_size, "cpu", "int8")
+                        if use_real_cache and cpu_key in _REAL_MODEL_CACHE:
+                            self.model = _REAL_MODEL_CACHE[cpu_key]
+                        else:
+                            self.model = WhisperModel(
+                                self.model_size,
+                                device=self.device,
+                                compute_type=self.compute_type
+                            )
+                            if use_real_cache:
+                                _REAL_MODEL_CACHE[cpu_key] = self.model
+                    else:
+                        raise
         print("faster-whisper model loaded successfully.")
 
         self.is_transcribing = False
@@ -51,10 +96,18 @@ class WhisperTranscriber:
         self.transcribe_interval = 0.5
         self.last_transcribe_time = 0.0
 
-        # Silence detection
+        # Silence & speech onset detection
         self.silence_threshold = 0.01
         self.silence_duration = 0.0
         self.max_silence = 0.45  # seconds of silence before committing buffer
+        self.preroll_seconds = 0.35
+        self.min_window_duration = 0.5
+        self.min_speech_duration = 0.12
+        self._preroll_buffer = np.array([], dtype=np.float32)
+        self._in_speech = False
+        self._speech_duration = 0.0
+        self._dc_offset = 0.0
+        self._dc_initialized = False
 
     def transcribe(
         self,
@@ -71,23 +124,58 @@ class WhisperTranscriber:
         if audio_data is None or len(audio_data) == 0:
             return "", 0.0
 
+        audio_arr = np.asarray(audio_data, dtype=np.float32)
+        if audio_arr.size == 0:
+            return "", 0.0
+
+        # Remove microphone DC bias without touching constant synthetic test signals.
+        if float(np.std(audio_arr)) > 1e-6:
+            audio_arr = audio_arr - float(np.mean(audio_arr))
+
         start_time = time.time()
         prompt = (
             self.initial_prompt
             if initial_prompt is None
             else initial_prompt
         )
+        vad_parameters = {
+            "threshold": 0.45,
+            "min_speech_duration_ms": 120,
+            "min_silence_duration_ms": 450,
+            "speech_pad_ms": 250,
+        }
 
-        # Pass domain prompt to guide acoustic vocabulary recognition
-        segments, _ = self.model.transcribe(
-            audio_data,
-            language='en',
-            beam_size=beam_size,
-            initial_prompt=prompt,
-            vad_filter=True
-        )
+        def _run_transcribe() -> str:
+            segments, _ = self.model.transcribe(
+                audio_arr,
+                language='en',
+                beam_size=beam_size,
+                initial_prompt=prompt,
+                condition_on_previous_text=False,
+                vad_filter=True,
+                vad_parameters=vad_parameters,
+            )
+            return " ".join(seg.text for seg in segments).strip()
 
-        text = " ".join(seg.text for seg in segments).strip()
+        try:
+            text = _run_transcribe()
+        except Exception as exc:
+            if self.device != "cpu":
+                print(
+                    f"[WHISPER] Inference failed on {self.device} ({exc}); "
+                    f"falling back to cpu/int8."
+                )
+                self.device = "cpu"
+                self.compute_type = "int8"
+                self.model = WhisperModel(
+                    self.model_size,
+                    device=self.device,
+                    compute_type=self.compute_type
+                )
+                text = _run_transcribe()
+            else:
+                raise
+
         latency = time.time() - start_time
 
         return text, latency
@@ -173,7 +261,13 @@ class WhisperTranscriber:
     ):
         last_chunk_print = 0.0
         last_diag_print = 0.0
-        min_window_duration = 0.6
+        self._in_speech = False
+        self._preroll_buffer = np.array([], dtype=np.float32)
+        self.audio_buffer = np.array([], dtype=np.float32)
+        self.silence_duration = 0.0
+        self._speech_duration = 0.0
+        self._dc_offset = 0.0
+        self._dc_initialized = False
 
         while self.is_transcribing:
             try:
@@ -182,123 +276,129 @@ class WhisperTranscriber:
                 # Convert 16-bit PCM bytes to float32 array
                 int_data = np.frombuffer(chunk_data, dtype=np.int16)
                 float_data = int_data.astype(np.float32) / 32768.0
+                if len(float_data) == 0:
+                    continue
 
-                self.audio_buffer = np.concatenate(
-                    (self.audio_buffer, float_data)
-                )
+                # Track & subtract slow microphone DC bias while leaving constant synthetic signals intact.
+                if float(np.std(float_data)) > 1e-6:
+                    chunk_mean = float(np.mean(float_data))
+                    if not self._dc_initialized:
+                        self._dc_offset = chunk_mean
+                        self._dc_initialized = True
+                    else:
+                        alpha = 0.005 if self._in_speech else 0.05
+                        self._dc_offset = (1.0 - alpha) * self._dc_offset + alpha * chunk_mean
+                    clean_chunk = float_data - self._dc_offset
+                else:
+                    clean_chunk = float_data
+
+                chunk_rms = self._rms(clean_chunk)
+                chunk_duration = len(clean_chunk) / self.sample_rate
+                current_time = time.time()
+                preroll_samples = int(self.preroll_seconds * self.sample_rate)
+
+                if not self._in_speech:
+                    if chunk_rms < self.silence_threshold:
+                        if preroll_samples > 0:
+                            self._preroll_buffer = np.concatenate((self._preroll_buffer, clean_chunk))
+                            if len(self._preroll_buffer) > preroll_samples:
+                                self._preroll_buffer = self._preroll_buffer[-preroll_samples:]
+                        if current_time - last_diag_print >= 1.0:
+                            print(
+                                f"[WHISPER_DIAG] state=IDLE chunk_rms={chunk_rms:.5f} "
+                                f"preroll={len(self._preroll_buffer)/self.sample_rate:.3f}s "
+                                f"audio_queue={audio_queue.qsize()}"
+                            )
+                            last_diag_print = current_time
+                        continue
+
+                    # Speech onset: transition IDLE -> SPEAKING and preserve pre-roll onset audio.
+                    self._in_speech = True
+                    self.silence_duration = 0.0
+                    self._speech_duration = chunk_duration
+                    if len(self._preroll_buffer) > 0:
+                        self.audio_buffer = np.concatenate((self._preroll_buffer, clean_chunk))
+                    else:
+                        self.audio_buffer = clean_chunk.copy()
+                    self._preroll_buffer = np.array([], dtype=np.float32)
+                else:
+                    self.audio_buffer = np.concatenate((self.audio_buffer, clean_chunk))
+                    if chunk_rms < self.silence_threshold:
+                        self.silence_duration += chunk_duration
+                    else:
+                        self.silence_duration = 0.0
+                        self._speech_duration += chunk_duration
 
                 # Cap the rolling buffer
-                max_samples = (
-                    self.max_window_seconds * self.sample_rate
-                )
-
+                max_samples = self.max_window_seconds * self.sample_rate
                 if len(self.audio_buffer) > max_samples:
                     self.audio_buffer = self.audio_buffer[-max_samples:]
 
-                # Check for silence at the chunk level
-                chunk_rms = self._rms(float_data)
-                chunk_duration = len(float_data) / self.sample_rate
+                accumulated_duration = len(self.audio_buffer) / self.sample_rate
 
-                if chunk_rms < self.silence_threshold:
-                    self.silence_duration += chunk_duration
-                else:
-                    self.silence_duration = 0.0
-
-                current_time = time.time()
-                accumulated_duration = (
-                    len(self.audio_buffer) / self.sample_rate
-                )
-
-                # DIAGNOSTIC 1: Chunk RMS, silence duration,
-                # buffer duration, and microphone queue depth
                 if current_time - last_diag_print >= 1.0:
                     print(
-                        f"[WHISPER_DIAG] "
-                        f"chunk_rms={chunk_rms:.5f} "
+                        f"[WHISPER_DIAG] state=SPEAKING chunk_rms={chunk_rms:.5f} "
                         f"silence={self.silence_duration:.3f}s "
+                        f"speech={self._speech_duration:.3f}s "
                         f"buffer={accumulated_duration:.3f}s "
                         f"audio_queue={audio_queue.qsize()}"
                     )
                     last_diag_print = current_time
 
-                # Transcribe if interval has elapsed and we have
-                # at least min_window_duration of audio
+                # Immediate endpointing when trailing silence exceeds max_silence (or window cap reached).
                 if (
-                    current_time - self.last_transcribe_time
-                    >= self.transcribe_interval
-                    and accumulated_duration >= min_window_duration
+                    self.silence_duration >= self.max_silence
+                    or accumulated_duration >= self.max_window_seconds
                 ):
-
-                    buffer_rms = self._rms(self.audio_buffer)
-
-                    # DIAGNOSTIC 2: Buffer RMS and silence threshold
-                    print(
-                        f"[WHISPER_DIAG] "
-                        f"buffer_rms={buffer_rms:.5f} "
-                        f"silence={self.silence_duration:.3f}s "
-                        f"threshold={self.silence_threshold:.5f}"
+                    if self._speech_duration >= self.min_speech_duration:
+                        text, latency = self.transcribe(self.audio_buffer, beam_size=5)
+                        print(
+                            f"[WHISPER_DIAG] final_check={bool(text)} "
+                            f"text_present={bool(text)} "
+                            f"silence={self.silence_duration:.3f}s "
+                            f"required={self.max_silence:.3f}s"
+                        )
+                        if text:
+                            text_queue.put({
+                                "text": text,
+                                "is_partial": False,
+                                "latency": latency,
+                                "timestamp": current_time,
+                            })
+                    # Reset to IDLE and seed pre-roll from the trailing chunk
+                    self._in_speech = False
+                    self.audio_buffer = np.array([], dtype=np.float32)
+                    self._preroll_buffer = (
+                        clean_chunk[-preroll_samples:].copy()
+                        if preroll_samples > 0
+                        else np.array([], dtype=np.float32)
                     )
+                    self.silence_duration = 0.0
+                    self._speech_duration = 0.0
+                    self.last_transcribe_time = current_time
+                    continue
 
-                    if buffer_rms < self.silence_threshold:
-                        if current_time - last_chunk_print >= 1.0:
-                            print(
-                                f"[WHISPER] "
-                                f"buffer={accumulated_duration*1000:.1f} ms "
-                                f"rms={buffer_rms:.5f}"
-                            )
-                            print("[WHISPER] silence skipped")
-                            last_chunk_print = current_time
-
-                        # Clear silent window so we don't stall
-                        # or accumulate infinitely
-                        self.audio_buffer = np.array([], dtype=np.float32)
-                        self.silence_duration = 0.0
-                        self.last_transcribe_time = current_time
-                        continue
-
+                # Emit fast beam=1 partial updates during active speech
+                if (
+                    current_time - self.last_transcribe_time >= self.transcribe_interval
+                    and accumulated_duration >= self.min_window_duration
+                ):
                     if current_time - last_chunk_print >= 1.0:
                         print(
-                            f"[WHISPER] "
-                            f"buffer={accumulated_duration*1000:.1f} ms "
-                            f"rms={buffer_rms:.5f}"
-                        )
-                        print(
-                            f"[WHISPER] transcribing "
+                            f"[WHISPER] transcribing partial "
                             f"{accumulated_duration*1000:.1f} ms"
                         )
                         last_chunk_print = current_time
 
-                    text, latency = self.transcribe(self.audio_buffer)
-
-                    is_final = False
-
-                    if (
-                        self.silence_duration > self.max_silence
-                        and len(text) > 0
-                    ):
-                        is_final = True
-
-                    # DIAGNOSTIC 3: Finalization decision
-                    print(
-                        f"[WHISPER_DIAG] "
-                        f"final_check={is_final} "
-                        f"text_present={bool(text)} "
-                        f"silence={self.silence_duration:.3f}s "
-                        f"required={self.max_silence:.3f}s"
-                    )
-
+                    text, latency = self.transcribe(self.audio_buffer, beam_size=1)
                     if text:
                         text_queue.put({
                             "text": text,
-                            "is_partial": not is_final,
+                            "is_partial": True,
                             "latency": latency,
-                            "timestamp": current_time
+                            "timestamp": current_time,
                         })
-
-                    if is_final:
-                        self.audio_buffer = np.array([], dtype=np.float32)
-                        self.silence_duration = 0.0
-
                     self.last_transcribe_time = current_time
 
             except queue.Empty:

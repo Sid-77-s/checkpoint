@@ -23,6 +23,32 @@ logger = logging.getLogger(__name__)
 class VisualPlanner:
     """Generates a VisualPlan based on multimodal context and visual opportunity."""
 
+    _NON_TARGET_CLASSES = frozenset({
+        "spatial_anchor", "anchor", "attribute", "property", "modifier", "location",
+    })
+    _ANCHOR_NAMES = frozenset({
+        "hand", "palm", "left hand", "right hand", "left palm", "right palm",
+        "head", "wrist", "finger", "fingers", "arm", "desk", "table", "surface",
+        "floor", "wall", "screen", "my hand", "your hand", "my head",
+    })
+
+    @classmethod
+    def _select_target_entities(cls, entities, allow_anchor_name_fallback: bool = True):
+        preferred = [
+            e for e in entities
+            if e.class_name.strip().lower() not in cls._NON_TARGET_CLASSES
+            and e.name.strip().lower() not in cls._ANCHOR_NAMES
+            and e.id.strip().lower() not in cls._ANCHOR_NAMES
+        ]
+        if preferred:
+            return preferred
+        if not allow_anchor_name_fallback:
+            return []
+        return [
+            e for e in entities
+            if e.class_name.strip().lower() not in cls._NON_TARGET_CLASSES
+        ]
+
     @classmethod
     def plan(cls, 
              nlp_event: NormalizedNlpEvent, 
@@ -65,8 +91,11 @@ class VisualPlanner:
                     action_type = ActionType.UPDATE
                     break
 
-        # If there are new explicit entities, they take priority as the primary target for CREATE/MOVE
-        new_entities = [e for e in nlp_event.entities if e.status == "new_explicit"]
+        # If there are new explicit non-anchor entities, they take priority as the primary target for CREATE/MOVE
+        new_entities = cls._select_target_entities(
+            [e for e in nlp_event.entities if e.status == "new_explicit"],
+            allow_anchor_name_fallback=(target_visual is None),
+        )
         if new_entities:
             ent = new_entities[0]
             primary_entity_id = ent.id
@@ -78,25 +107,32 @@ class VisualPlanner:
                 action_type = ActionType.CREATE
                 target_visual = None # We are creating it, so it doesn't exist yet
         elif not primary_entity_id and nlp_event.entities:
-            # If they are existing/inferred, maybe update
-            ent = nlp_event.entities[0]
-            primary_entity_id = ent.id
-            target_visual = visual_state.get_visual(primary_entity_id) or visual_state.get_visual_by_concept(ent.name)
-            if target_visual:
-                action_type = ActionType.UPDATE
-                primary_entity_id = target_visual.visual_id
-            else:
-                action_type = ActionType.CREATE
+            # If they are existing/inferred, maybe update (skipping spatial anchors)
+            fallback_entities = cls._select_target_entities(nlp_event.entities)
+            if fallback_entities:
+                ent = fallback_entities[0]
+                primary_entity_id = ent.id
+                target_visual = visual_state.get_visual(primary_entity_id) or visual_state.get_visual_by_concept(ent.name)
+                if target_visual:
+                    action_type = ActionType.UPDATE
+                    primary_entity_id = target_visual.visual_id
+                else:
+                    action_type = ActionType.CREATE
 
         # Handle specific intent actions (like remove or animate)
         text_lower = nlp_event.text_segment.lower()
-        if "remove" in text_lower or "delete" in text_lower or "hide" in text_lower:
+        if any(kw in text_lower for kw in ("remove", "delete", "hide")):
             if target_visual:
                 action_type = ActionType.REMOVE
+            else:
+                plan.reason = "No active visual matches removal target."
+                return plan
         elif any(term in text_lower for term in (
             "animate", "rotate", "orbit", "bounce", "fall", "hover", "pulse", "swing",
-            "shake", "spin", "flip", "make it run", "running", "stand", "pause animation",
-            "resume animation", "stop animation",
+            "shake", "spin", "flip", "make it run", "running", "stand",
+            "pause the animation", "resume the animation", "stop the animation",
+            "pause animation", "resume animation", "stop animation",
+            "pause animating", "resume animating", "stop animating",
         )):
              if target_visual:
                  action_type = ActionType.ANIMATE
@@ -153,8 +189,11 @@ class VisualPlanner:
         if action_type == ActionType.ANIMATE:
              animation_type = "procedural"
              anim_state = "moving"
-             for phrase, name in (("pause animation", "pause"), ("resume animation", "resume"),
-                                  ("stop animation", "stop"), ("rotate", "rotate"), ("orbit", "orbit"),
+             for phrase, name in (("pause the animation", "pause"), ("resume the animation", "resume"),
+                                  ("stop the animation", "stop"), ("pause animation", "pause"),
+                                  ("resume animation", "resume"), ("stop animation", "stop"),
+                                  ("pause animating", "pause"), ("resume animating", "resume"),
+                                  ("stop animating", "stop"), ("rotate", "rotate"), ("orbit", "orbit"),
                                   ("bounce", "bounce"), ("fall", "fall"), ("hover", "hover"),
                                   ("pulse", "pulse"), ("swing", "swing"), ("shake", "shake"),
                                   ("spin", "spin"), ("flip", "flip")):

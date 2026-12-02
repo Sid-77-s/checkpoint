@@ -61,10 +61,14 @@ class FluxCloudProvider(BaseImageProvider):
     ) -> None:
         super().__init__(name="flux-cloud")
         # Load API key strictly from param or environment, NEVER hardcode
+        # Explicit api_key="" disables env fallback (R4 local-only enforcement).
         self._api_key = (
             api_key
-            or os.environ.get("BFL_API_KEY")
-            or os.environ.get("BLACK_FOREST_LABS_API_KEY")
+            if api_key is not None
+            else (
+                os.environ.get("BFL_API_KEY")
+                or os.environ.get("BLACK_FOREST_LABS_API_KEY")
+            )
         )
         self.model_name = model_name or os.environ.get("BFL_MODEL") or DEFAULT_BFL_MODEL
         self.edit_model_name = (

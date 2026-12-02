@@ -93,8 +93,13 @@ from integration.generation.animation_engine import AnimationConfig, AnimationTy
 
 from integration.generation.renderer3d import SoftwareRenderer3D
 
+_CATALOGUE_DB = _ROOT / "assets" / "catalogue.db"
 _ASSET_STORE = ConceptAssetStore(asset_dir=_ROOT / "assets")
-_GEN_ENGINE = GenerationEngine(asset_store=_ASSET_STORE, asset_dir=_ROOT / "assets")
+_GEN_ENGINE = GenerationEngine(
+    asset_store=_ASSET_STORE,
+    asset_dir=_ROOT / "assets",
+    catalogue_db=_CATALOGUE_DB if _CATALOGUE_DB.is_file() else None,
+)
 _3D_RENDERER = SoftwareRenderer3D()
 
 # ---------------------------------------------------------------------------
@@ -137,12 +142,19 @@ class _LatencyTrace:
             row["frame_id"] = frame_id
         if stage == "transcript_finalized" and row["correlation_id"]:
             self._finalized_ns[row["correlation_id"]] = now_ns
+            if len(self._finalized_ns) > 2048:
+                oldest = next(iter(self._finalized_ns))
+                self._finalized_ns.pop(oldest, None)
         row.update(fields)
         try:
             line = json.dumps(row, separators=(",", ":"), default=str) + "\n"
             with self._lock:
                 if self._closed:
                     return
+                if len(self._render_correlation_by_visual) > 2048:
+                    self._render_correlation_by_visual.clear()
+                if len(self._rendered_pairs) > 4096:
+                    self._rendered_pairs.clear()
                 self._stream.write(line)
                 if time.perf_counter() - self._last_flush >= 1.0:
                     self._stream.flush()
@@ -181,6 +193,7 @@ _LH              = 20
 _C_SHADOW        = (10,  10,  10)
 _C_TEXT          = (220, 220, 220)
 _C_OPPORTUNITY   = (0, 220, 220)    # teal-yellow — matches existing demo
+_C_BORDER        = _C_OPPORTUNITY   # border & badge color for 3D visual viewport
 _C_NLP_PANEL     = (80,  220, 255)  # amber for NLP section
 _C_FUSION_PANEL  = (100, 255, 100)  # green for fusion section
 _C_NONE          = (120, 120, 120)  # grey for idle/NONE
@@ -260,8 +273,9 @@ class LiveState:
         if _spatial_start.match(c):
             return False
         # Reject pure anchor words
-        _pure_anchors = {"hand", "palm", "wrist", "finger", "fingers", "arm", "desk",
-                         "table", "surface", "floor", "wall", "screen", "my hand", "your hand"}
+        _pure_anchors = {"hand", "palm", "wrist", "finger", "fingers", "arm", "head", "face",
+                         "desk", "table", "surface", "floor", "wall", "screen",
+                         "my hand", "your hand", "my head", "your head"}
         if c in _pure_anchors:
             return False
         # Reject excessively long compound phrases (> 3 words usually indicates a sentence fragment)
@@ -363,10 +377,11 @@ class LiveState:
                         requested = aliases.get(requested, requested)
                         if requested == "stop":
                             self.gen_engine.stop_animation(animation_target)
-                        elif requested in {x.value for x in AnimationType}:
+                        else:
                             try:
+                                anim_enum = AnimationType(requested)
                                 config = AnimationConfig(
-                                    type=AnimationType(requested), speed=plan.animation.speed,
+                                    type=anim_enum, speed=plan.animation.speed,
                                     direction=plan.animation.direction, intensity=plan.animation.intensity,
                                     transition_seconds=plan.animation.transition_seconds,
                                     axis=plan.animation.axis, distance=plan.animation.distance,
@@ -376,7 +391,7 @@ class LiveState:
                                 self.gen_engine.animate_representation(
                                     animation_target, config, request_id=plan.event_id
                                 )
-                            except ValueError:
+                            except (ValueError, TypeError):
                                 pass
 
             elif plan.action not in (ActionType.NONE, None):
@@ -636,6 +651,8 @@ def _nlp_thread(
 
     print("[NLP] Loading QwenExtractor (%s)…" % model_name)
     deep_proc = QwenExtractor(model_name=model_name)
+    if hasattr(deep_proc, "warmup"):
+        threading.Thread(target=deep_proc.warmup, daemon=True, name="qwen-warmup").start()
 
     # ── Attach diagnostic probes BEFORE starting threads ─────────────
     diag = _DiagMonitor(trace=trace)
@@ -794,33 +811,41 @@ def _draw_visual_opportunity(
     has_image = asset is not None and getattr(asset, "is_valid_image", False)
     has_content = has_3d or has_image
 
+    if frame is None or frame.size == 0:
+        return
+
     render_started_ns = time.perf_counter_ns()
     if has_3d:
         # 1. Render true 3D model in real time on the video frame with turntable animation
         current_t = time.monotonic()
-        _3D_RENDERER.render(
-            frame,
-            model_3d,
-            bbox=target_bbox,
-            t=current_t,
-        )
-        # 2. Draw border and high-contrast concept badge
-        x1 = int(round(target_bbox[0] * frame.shape[1]))
-        y1 = int(round(target_bbox[1] * frame.shape[0]))
-        x2 = int(round(target_bbox[2] * frame.shape[1]))
-        y2 = int(round(target_bbox[3] * frame.shape[0]))
+        try:
+            _3D_RENDERER.render(
+                frame,
+                model_3d,
+                bbox=target_bbox,
+                t=current_t,
+            )
+        except Exception as exc:
+            logger.warning("3D render error for '%s': %s", active_concept, exc)
+        # 2. Draw border and high-contrast concept badge (clamped safely to frame bounds)
+        fh, fw = frame.shape[:2]
+        x1 = max(0, min(fw - 1, int(round(target_bbox[0] * fw))))
+        y1 = max(0, min(fh - 1, int(round(target_bbox[1] * fh))))
+        x2 = max(x1 + 10, min(fw, int(round(target_bbox[2] * fw))))
+        y2 = max(y1 + 10, min(fh, int(round(target_bbox[3] * fh))))
         _draw_dashed_rect(frame, (x1, y1), (x2, y2), _C_BORDER, thickness=2, dash_length=15)
         display_concept = format_concept_label(active_concept)
         box_w = max(10, x2 - x1)
         clipped_label = clip_text_to_width(display_concept, max(30, box_w - 12), scale=_FS_LABEL, thickness=_FT)
-        (tw, th), baseline = cv2.getTextSize(clipped_label, _FONT, _FS_LABEL, _FT)
-        badge_x1 = x1 + 6
+        (tw, th), _ = cv2.getTextSize(clipped_label, _FONT, _FS_LABEL, _FT)
+        badge_x1 = max(0, min(fw - 1, x1 + 6))
         badge_y1 = max(0, y1 - th - 8)
-        badge_x2 = badge_x1 + tw + 12
-        badge_y2 = y1
+        badge_x2 = min(fw, badge_x1 + tw + 12)
+        badge_y2 = max(badge_y1 + 1, y1)
         cv2.rectangle(frame, (badge_x1, badge_y1), (badge_x2, badge_y2), (20, 20, 20), -1)
         cv2.rectangle(frame, (badge_x1, badge_y1), (badge_x2, badge_y2), _C_BORDER, 1)
-        cv2.putText(frame, clipped_label, (badge_x1 + 6, y1 - 4), _FONT, _FS_LABEL, _C_BORDER, _FT, _LT)
+        text_y = max(th + 2, y1 - 4)
+        cv2.putText(frame, clipped_label, (badge_x1 + 6, text_y), _FONT, _FS_LABEL, _C_BORDER, _FT, _LT)
     elif has_content:
         render_box_and_asset(
             frame,
@@ -1041,8 +1066,44 @@ def run(
     print("  Press Q / ESC to quit.")
     print("=" * 60)
 
+    # ── 4b. Background async perception worker (decouples display FPS from YOLO/MediaPipe) ──
+    perc_lock = threading.Lock()
+    perc_event = threading.Event()
+    latest_perc_frame: list = [None]
+    shared_scene: list = [None]
+
+    def _perception_worker() -> None:
+        while not stop_event.is_set():
+            if not perc_event.wait(timeout=0.05):
+                continue
+            perc_event.clear()
+            if stop_event.is_set():
+                break
+            with perc_lock:
+                pf = latest_perc_frame[0]
+                latest_perc_frame[0] = None
+            if pf is None or pipeline is None:
+                continue
+            try:
+                vision_started_ns = time.perf_counter_ns()
+                result, *_ = pipeline.process(pf)
+                trace.record("vision_frame_complete", started_ns=vision_started_ns,
+                             frame_id=pf.frame_id)
+                with perc_lock:
+                    shared_scene[0] = result
+                if result is not None:
+                    runtime.process_vision_update(result)
+            except Exception as exc:
+                logger.warning("Perception error: %s", exc)
+
+    perc_t: Optional[threading.Thread] = None
+    if pipeline is not None:
+        perc_t = threading.Thread(target=_perception_worker, daemon=True, name="perception-worker")
+        perc_t.start()
+
     # ── 5. Display loop ───────────────────────────────────────────
     last_scene = None
+    invisible_streak = 0
     cv2.namedWindow(_WINDOW, cv2.WINDOW_NORMAL)
     start_time = time.monotonic()
 
@@ -1052,8 +1113,15 @@ def run(
                 break
 
             camera_wait_started_ns = time.perf_counter_ns()
-            frame_data = reader.read_latest(timeout=0.2)
+            frame_data = reader.read_latest(timeout=0.03)
             if frame_data is None:
+                # Keep pumping Win32 HighGUI event queue during camera stalls
+                try:
+                    key = cv2.waitKey(1) & 0xFF
+                    if key in (ord("q"), ord("Q"), 27):
+                        break
+                except cv2.error:
+                    pass
                 continue
             trace.record("camera_consumer_wait", started_ns=camera_wait_started_ns,
                          frame_id=frame_data.frame_id)
@@ -1063,16 +1131,15 @@ def run(
             cv2.flip(frame_data.image, 1, dst=frame_data.image)
 
             if pipeline is not None:
-                try:
-                    vision_started_ns = time.perf_counter_ns()
-                    result, *_ = pipeline.process(frame_data)
-                    trace.record("vision_frame_complete", started_ns=vision_started_ns,
-                                 frame_id=frame_data.frame_id)
-                    last_scene = result
-                    if last_scene is not None:
-                        runtime.process_vision_update(last_scene)
-                except Exception as exc:
-                    logger.warning("Perception error: %s", exc)
+                from src.camera.capture import CapturedFrame
+                with perc_lock:
+                    latest_perc_frame[0] = CapturedFrame(
+                        frame_id=frame_data.frame_id,
+                        capture_timestamp=frame_data.capture_timestamp,
+                        image=frame_data.image.copy(),
+                    )
+                    last_scene = shared_scene[0]
+                perc_event.set()
 
             # Snapshot state (including active concept)
             transcript, is_partial, intent, intent_conf, entities, plan, active_concept = live_state.snapshot()
@@ -1081,26 +1148,49 @@ def run(
 
             # Existing yellow VisualOpportunity rectangle with active concept label
             render_started_ns = time.perf_counter_ns()
-            _draw_visual_opportunity(frame_data.image, last_scene, concept_label=active_concept)
+            try:
+                _draw_visual_opportunity(
+                    frame_data.image,
+                    last_scene,
+                    concept_label=active_concept,
+                    asset_store=_ASSET_STORE,
+                )
+            except Exception as exc:
+                logger.warning("Visual opportunity draw error: %s", exc)
 
             # Integration HUD (hidden by default for clean view; enabled with --show-hud / --debug)
             if show_hud:
-                _draw_integration_hud(
-                    frame_data.image,
-                    transcript, is_partial,
-                    intent, intent_conf,
-                    entities, plan,
-                )
+                try:
+                    _draw_integration_hud(
+                        frame_data.image,
+                        transcript, is_partial,
+                        intent, intent_conf,
+                        entities, plan,
+                    )
+                except Exception as exc:
+                    logger.warning("HUD draw error: %s", exc)
 
-            cv2.imshow(_WINDOW, frame_data.image)
+            try:
+                cv2.imshow(_WINDOW, frame_data.image)
+            except cv2.error as exc:
+                logger.warning("cv2.imshow warning: %s", exc)
             trace.record("frame_ready_for_display", started_ns=render_started_ns,
                          frame_id=frame_data.frame_id)
 
-            key = cv2.waitKey(1) & 0xFF
-            if key in (ord("q"), ord("Q"), 27):
-                break
-            if cv2.getWindowProperty(_WINDOW, cv2.WND_PROP_VISIBLE) < 1:
-                break
+            try:
+                key = cv2.waitKey(1) & 0xFF
+                if key in (ord("q"), ord("Q"), 27):
+                    break
+                if cv2.getWindowProperty(_WINDOW, cv2.WND_PROP_VISIBLE) < 1:
+                    invisible_streak += 1
+                    if invisible_streak >= 10:
+                        break
+                else:
+                    invisible_streak = 0
+            except cv2.error:
+                invisible_streak += 1
+                if invisible_streak >= 10:
+                    break
 
     except KeyboardInterrupt:
         print("\nInterrupted.")
@@ -1109,11 +1199,17 @@ def run(
         return 1
     finally:
         stop_event.set()
+        perc_event.set()
+        if perc_t is not None:
+            perc_t.join(timeout=2.0)
         if pipeline is not None:
             pipeline.close()
         _GEN_ENGINE.shutdown(wait=False)
         reader.stop()
-        cv2.destroyAllWindows()
+        try:
+            cv2.destroyAllWindows()
+        except cv2.error:
+            pass
         trace.close()
         print("Demo shutdown complete.")
 

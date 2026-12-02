@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import math
 import struct
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
@@ -113,43 +114,65 @@ class Model3D:
     description: str = ""
     metadata: Dict[str, Any] = field(default_factory=dict)
     animation_suspended: bool = False
+    _lock: threading.RLock = field(default_factory=threading.RLock, init=False, repr=False, compare=False)
+
+    def get_meshes(self, include_hidden: bool = False) -> List[Mesh3D]:
+        """Collects meshes across the node hierarchy without triggering animation_fn."""
+        with self._lock:
+            meshes: List[Mesh3D] = []
+            stack = [self.root]
+            while stack:
+                node = stack.pop()
+                if not include_hidden and not node.visible:
+                    continue
+                if node.mesh is not None:
+                    meshes.append(node.mesh)
+                if node.children:
+                    stack.extend(reversed(node.children))
+            return meshes
 
     def get_all_meshes_with_transforms(self, t: float = 0.0) -> List[Tuple[Mesh3D, np.ndarray]]:
         """Applies animation tick and traverses hierarchy to collect meshes with world matrices."""
-        if self.animation_fn is not None and not self.animation_suspended:
-            try:
-                self.animation_fn(self, t)
-            except Exception:
-                pass
+        with self._lock:
+            if self.animation_fn is not None and not self.animation_suspended:
+                try:
+                    self.animation_fn(self, t)
+                except Exception:
+                    pass
 
-        results: List[Tuple[Mesh3D, np.ndarray]] = []
+            results: List[Tuple[Mesh3D, np.ndarray]] = []
 
-        def _traverse(node: ModelNode3D, parent_mat: np.ndarray) -> None:
-            if not node.visible:
-                return
-            world_mat = parent_mat @ node.get_local_transform()
-            if node.mesh is not None:
-                results.append((node.mesh, world_mat))
-            for child in node.children:
-                _traverse(child, world_mat)
+            def _traverse(node: ModelNode3D, parent_mat: np.ndarray) -> None:
+                if not node.visible:
+                    return
+                world_mat = parent_mat @ node.get_local_transform()
+                if node.mesh is not None:
+                    results.append((node.mesh, world_mat))
+                for child in node.children:
+                    _traverse(child, world_mat)
 
-        _traverse(self.root, np.eye(4, dtype=np.float32))
-        return results
+            _traverse(self.root, np.eye(4, dtype=np.float32))
+            return results
 
     def find_node(self, name: str) -> Optional[ModelNode3D]:
         """Finds a component node by name in the hierarchy."""
-        stack = [self.root]
-        while stack:
-            cur = stack.pop()
-            if cur.name == name:
-                return cur
-            stack.extend(cur.children)
-        return None
+        with self._lock:
+            stack = [self.root]
+            while stack:
+                cur = stack.pop()
+                if cur.name == name:
+                    return cur
+                stack.extend(cur.children)
+            return None
 
     @property
     def num_triangles(self) -> int:
         """Returns the total number of triangular faces in this model."""
-        return sum(len(m.faces) for m, _ in self.get_all_meshes_with_transforms())
+        return sum(len(m.faces) for m in self.get_meshes())
+
+    def total_triangles(self) -> int:
+        """Method alias returning total triangular face count across visible meshes."""
+        return self.num_triangles
 
 
 # ---------------------------------------------------------------------------

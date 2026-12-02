@@ -16,7 +16,7 @@ import logging
 import threading
 import time
 from pathlib import Path
-from typing import Callable, Dict, Optional, Set, Union
+from typing import Any, Callable, Dict, Optional, Set, Union
 import numpy as np
 
 from MagicMirror_Visualisation.src.perception.assets import (
@@ -90,8 +90,9 @@ class GenerationEngine:
             catalogue_db=catalogue_db,
         )
 
-        # Instantiate secondary 2D providers
-        self.flux_provider = flux_provider or FluxCloudProvider(asset_dir=self.asset_dir)
+        # Instantiate secondary 2D providers (cloud FLUX disabled unless explicitly injected)
+        self._explicit_flux = flux_provider is not None
+        self.flux_provider = flux_provider or FluxCloudProvider(api_key="", asset_dir=self.asset_dir)
         self.sdxl_provider = sdxl_provider or ComfyUIProvider(asset_dir=self.asset_dir)
         self.procedural_provider = procedural_provider or ProceduralVisualProvider(asset_dir=self.asset_dir)
 
@@ -102,7 +103,13 @@ class GenerationEngine:
         }
 
         self.cache = AssetCache(asset_dir=self.asset_dir, asset_store=self.asset_store)
-        self.router = GenerationRouter(providers=self.providers, cache=self.cache)
+        self.router = GenerationRouter(
+            providers=self.providers,
+            cache=self.cache,
+            allow_cloud=self._explicit_flux,
+        )
+        self._preview_renderer = None
+        self._preview_cache: Dict[str, np.ndarray] = {}
 
         # Worker pool for non-blocking secondary generation
         self._executor = concurrent.futures.ThreadPoolExecutor(
@@ -175,17 +182,22 @@ class GenerationEngine:
                         self.on_asset_failed(request.concept, str(exc))
                     return job
 
-                # Render preview snapshot for 2D asset compatibility with transparent BGRA
+                # Skip redundant 2D preview rasterization when live_3d=True; otherwise reuse cached 128x128 BGRA preview
                 preview_img = None
-                try:
-                    from integration.generation.renderer3d import SoftwareRenderer3D
-                    rgb_buf = np.zeros((256, 256, 3), dtype=np.uint8)
-                    renderer = SoftwareRenderer3D()
-                    renderer.render(rgb_buf, model, bbox=(0.0, 0.0, 1.0, 1.0), t=0.0)
-                    alpha = (np.any(rgb_buf > 0, axis=2).astype(np.uint8)) * 255
-                    preview_img = np.dstack([rgb_buf, alpha])
-                except Exception:
-                    preview_img = None
+                if request.live_3d is not True:
+                    preview_img = self._preview_cache.get(key)
+                    if preview_img is None:
+                        try:
+                            from integration.generation.renderer3d import SoftwareRenderer3D
+                            if self._preview_renderer is None:
+                                self._preview_renderer = SoftwareRenderer3D()
+                            rgb_buf = np.zeros((128, 128, 3), dtype=np.uint8)
+                            self._preview_renderer.render(rgb_buf, model, bbox=(0.0, 0.0, 1.0, 1.0), t=0.0)
+                            alpha = (np.any(rgb_buf > 0, axis=2).astype(np.uint8)) * 255
+                            preview_img = np.dstack([rgb_buf, alpha])
+                            self._preview_cache[key] = preview_img
+                        except Exception:
+                            preview_img = None
 
                 registered_asset = self.asset_store.register_asset(
                     concept=request.concept,

@@ -45,11 +45,16 @@ class GenerationRouter:
         cache: Optional[AssetCache] = None,
         default_local_provider: ProviderType = ProviderType.SDXL_LOCAL,
         default_cloud_provider: ProviderType = ProviderType.FLUX_CLOUD,
+        allow_cloud: bool = True,
     ) -> None:
         self.providers = providers
         self.cache = cache
         self.default_local = default_local_provider
         self.default_cloud = default_cloud_provider
+        self.allow_cloud = allow_cloud
+
+    def _cloud_fallback(self) -> List[ProviderType]:
+        return [self.default_cloud] if self.allow_cloud else []
 
     def route(self, request: GenerationRequest) -> RoutingDecision:
         """Determines primary provider and ordered fallback chain."""
@@ -73,12 +78,12 @@ class GenerationRouter:
             return RoutingDecision(
                 provider_type=ProviderType.PROCEDURAL,
                 reason="Procedural scientific visual requested for domain concept",
-                fallback_chain=[self.default_local, self.default_cloud],
+                fallback_chain=[self.default_local, *self._cloud_fallback()],
             )
 
         # 3. Image editing
         if request.mode == GenerationMode.IMAGE_EDIT:
-            if request.quality == QualityTier.HIGH_DETAIL and self._is_available(self.default_cloud):
+            if self.allow_cloud and request.quality == QualityTier.HIGH_DETAIL and self._is_available(self.default_cloud):
                 return RoutingDecision(
                     provider_type=self.default_cloud,
                     reason="High-detail image edit routed to cloud FLUX fill endpoint",
@@ -88,13 +93,19 @@ class GenerationRouter:
                 return RoutingDecision(
                     provider_type=self.default_local,
                     reason="Image edit routed to local SDXL img2img pipeline",
-                    fallback_chain=[self.default_cloud, ProviderType.PROCEDURAL],
+                    fallback_chain=[*self._cloud_fallback(), ProviderType.PROCEDURAL],
                 )
-            else:
+            elif self.allow_cloud and self._is_available(self.default_cloud):
                 return RoutingDecision(
                     provider_type=self.default_cloud,
                     reason="Image edit routed to cloud FLUX (local SDXL unavailable)",
                     fallback_chain=[ProviderType.PROCEDURAL],
+                )
+            else:
+                return RoutingDecision(
+                    provider_type=ProviderType.PROCEDURAL,
+                    reason="Local SDXL unavailable and cloud disabled; falling back to procedural",
+                    fallback_chain=[],
                 )
 
         # 4. High-detail generation
@@ -105,7 +116,7 @@ class GenerationRouter:
             or "hyperrealistic" in (request.prompt or "").lower()
         )
         if is_high_detail:
-            if self._is_available(self.default_cloud):
+            if self.allow_cloud and self._is_available(self.default_cloud):
                 return RoutingDecision(
                     provider_type=self.default_cloud,
                     reason="High-detail visual generation routed to cloud FLUX",
@@ -114,7 +125,7 @@ class GenerationRouter:
             else:
                 return RoutingDecision(
                     provider_type=self.default_local,
-                    reason="Cloud FLUX unavailable for high-detail; falling back to local SDXL",
+                    reason="Cloud FLUX unavailable or disabled for high-detail; falling back to local SDXL",
                     fallback_chain=[ProviderType.PROCEDURAL],
                 )
 
@@ -123,9 +134,9 @@ class GenerationRouter:
             return RoutingDecision(
                 provider_type=self.default_local,
                 reason="Simple educational object routed to local SDXL",
-                fallback_chain=[self.default_cloud, ProviderType.PROCEDURAL],
+                fallback_chain=[*self._cloud_fallback(), ProviderType.PROCEDURAL],
             )
-        elif self._is_available(self.default_cloud):
+        elif self.allow_cloud and self._is_available(self.default_cloud):
             return RoutingDecision(
                 provider_type=self.default_cloud,
                 reason="Local SDXL unavailable; routing educational object to cloud FLUX",
@@ -139,6 +150,8 @@ class GenerationRouter:
             )
 
     def _is_available(self, ptype: ProviderType) -> bool:
+        if not self.allow_cloud and ptype == self.default_cloud:
+            return False
         prov = self.providers.get(ptype)
         return prov is not None and prov.is_available()
 

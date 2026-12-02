@@ -76,6 +76,7 @@ class Local3DAssetRetriever:
         # 3. Database catalog search if available
         if self.database_path and self.database_path.is_file():
             results = search_catalogue(self.database_path, query=concept, limit=5)
+            models_root = self.models_dir.resolve()
             for res in results:
                 lic = res.get("license")
                 if not self.policy.is_permitted(lic):
@@ -83,8 +84,15 @@ class Local3DAssetRetriever:
                 # Look for matching local GLB
                 uid = res.get("uid", "")
                 name = res.get("name", "")
+                candidates: List[Path] = []
+                source_url = res.get("source_url")
+                if source_url and isinstance(source_url, str) and not source_url.startswith(("http://", "https://")):
+                    rel_path = (self.models_dir / source_url).resolve()
+                    if rel_path.is_relative_to(models_root):
+                        candidates.append(rel_path)
                 for candidate_name in (f"{uid}.glb", f"{name}.glb"):
-                    candidate_file = self.models_dir / candidate_name
+                    candidates.append(self.models_dir / candidate_name)
+                for candidate_file in candidates:
                     if candidate_file.is_file():
                         model = load_glb(candidate_file)
                         model.concept = concept

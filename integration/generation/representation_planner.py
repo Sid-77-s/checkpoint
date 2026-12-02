@@ -77,9 +77,27 @@ _CONCEPTS = (
 )
 
 
+_ANIMAL_IDENTITY = ConceptIdentity(
+    "object.animal",
+    "physical_object",
+    "dog",
+    ("animal",),
+    ("four limbs", "head", "tail"),
+)
+
+
 def validate_concept(concept: str) -> RepresentationEligibility:
     """Resolve exact identity and procedural eligibility; never guess by broad substring."""
     clean = " ".join(concept.casefold().replace("-", " ").split())
+    if clean in ("animal", "an animal"):
+        return RepresentationEligibility(
+            concept,
+            _ANIMAL_IDENTITY,
+            FidelityLevel.ILLUSTRATIVE,
+            0.85,
+            ("matched exact canonical identity", "representative local animal asset available"),
+            True,
+        )
     identity = next((item for item in _CONCEPTS if clean in item.aliases), None)
     if identity is None:
         words = clean.split()

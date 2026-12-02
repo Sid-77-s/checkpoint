@@ -52,6 +52,7 @@ class GenerationRequest:
     representation_type: Optional[str] = None
     representation_category: Optional[str] = None
     prefer_3d: bool = True
+    live_3d: Optional[bool] = None
     metadata: Dict[str, Any] = field(default_factory=dict)
 
     def effective_prompt(self) -> str:
