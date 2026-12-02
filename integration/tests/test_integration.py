@@ -140,6 +140,43 @@ class TestIntegrationLayer(unittest.TestCase):
         self.assertIn(p3.action, [ActionType.CREATE, ActionType.UPDATE])
         self.assertEqual(p3.visual_id, "sun_1")
 
+    def test_animation_speed_and_stop_commands_target_existing_visual(self):
+        self.runtime.process_nlp_update(create_nlp_json(
+            "Imagine an apple.", "hypothetical",
+            entities=[{"id": "apple", "name": "apple", "class": "object", "status": "new_explicit"}],
+        ))
+        created_animation = self.runtime.process_nlp_update(create_nlp_json(
+            "Make it spin.", "instructing", corefs=[{"text_reference": "it", "resolved_entity": "apple"}],
+        ))
+        self.assertEqual(created_animation.action, ActionType.ANIMATE)
+        self.assertEqual(created_animation.animation.type, "spin")
+
+        faster = self.runtime.process_nlp_update(create_nlp_json(
+            "Make it spin faster.", "explaining",
+            entities=[{"id": "apple", "name": "apple", "class": "object", "status": "new_explicit"}],
+        ))
+        self.assertEqual(faster.action, ActionType.ANIMATE)
+        self.assertEqual(faster.visual_id, "apple")
+        self.assertEqual(faster.animation.state, "speed_up")
+
+        slower = self.runtime.process_nlp_update(create_nlp_json(
+            "Make it spin slower.", "explaining",
+            entities=[{"id": "apple", "name": "apple", "class": "object", "status": "new_explicit"}],
+        ))
+        self.assertEqual(slower.action, ActionType.ANIMATE)
+        self.assertEqual(slower.visual_id, "apple")
+        self.assertEqual(slower.animation.state, "speed_down")
+
+        stopped = self.runtime.process_nlp_update(create_nlp_json(
+            "Stop the animation.", "explaining", entities=[
+                {"id": "apple", "name": "apple", "class": "object", "status": "new_explicit"},
+                {"id": "animation", "name": "animation", "class": "object", "status": "new_explicit"},
+            ],
+        ))
+        self.assertEqual(stopped.action, ActionType.ANIMATE)
+        self.assertEqual(stopped.visual_id, "apple")
+        self.assertEqual(stopped.animation.state, "stop")
+
     def test_14_unresolvable_reference(self):
         text = "Put it there."
         nlp_json = create_nlp_json(text, "instructing", corefs=[]) # no resolved entity

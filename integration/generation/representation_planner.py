@@ -73,6 +73,7 @@ _CONCEPTS = (
         ("tree", ("tree", "plant"), ("trunk", "foliage")), ("cup", ("cup", "mug", "coffee cup"), ("vessel", "opening", "handle")),
         ("book", ("book", "manual", "notebook"), ("covers", "pages")), ("dog", ("dog", "puppy", "hound"), ("four limbs", "head", "tail")),
         ("person", ("person", "human", "avatar", "man", "woman"), ("head", "torso", "limbs")),
+        ("steel_ball", ("steel ball", "gyro steel ball", "jojo steel ball", "jojo"), ("emerald metallic sphere", "engraved geometric bands", "curved surface medallions")),
     )),
 )
 
@@ -107,8 +108,9 @@ def validate_concept(concept: str) -> RepresentationEligibility:
                                          ("no verified exact identity or faithful procedural template",), False)
     supported = {"system.solar",
                  "object.apple", "object.atom", "object.molecule", "object.water", "object.chair", "object.car",
-                 "object.tree", "object.cup", "object.book", "object.dog", "object.person", "science.wave",
-                 "science.heart", "science.solar system", "technical.gear train", "technical.electrical circuit"}
+                 "object.tree", "object.cup", "object.book", "object.dog", "object.person", "object.steel_ball",
+                 "science.wave", "science.heart", "science.solar system", "technical.gear train",
+                 "technical.electrical circuit"}
     if identity.canonical_id not in supported:
         return RepresentationEligibility(concept, identity, FidelityLevel.UNAVAILABLE, 0.2,
                                          ("identity recognized but no verified representation template",), False)

@@ -137,6 +137,10 @@ def _json_records(path: Path) -> Iterator[tuple[str, dict[str, Any]]]:
                     raise ValueError(f"Malformed UID-keyed JSON: {path}") from exc
                 if not isinstance(payload, dict):
                     raise ValueError(f"Expected UID-keyed JSON object: {path}")
+                single_uid = _identifier(payload)
+                if single_uid and any(k in payload for k in ("name", "license", "fileIdentifier", "file")):
+                    yield single_uid, payload
+                    return
                 for uid, item in payload.items():
                     if isinstance(item, dict):
                         yield str(uid), item

@@ -359,7 +359,12 @@ class LiveState:
                     command = (plan.animation.type or plan.animation.state or "").casefold()
                     state = (plan.animation.state or "").casefold()
                     controls = {"pause", "paused", "resume", "resumed", "stop", "stopped"}
-                    if command in controls or state in controls:
+                    if command in ("speed_up", "speed_down") or state in ("speed_up", "speed_down"):
+                        adjustment = command if command in ("speed_up", "speed_down") else state
+                        self.gen_engine.adjust_animation_speed(
+                            animation_target, 1.25 if adjustment == "speed_up" else 0.8
+                        )
+                    elif command in controls or state in controls:
                         control = command if command in controls else state
                         if control in ("pause", "paused"):
                             self.gen_engine.pause_animation(animation_target)

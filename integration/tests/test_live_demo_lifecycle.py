@@ -80,6 +80,32 @@ def test_spoken_lifecycle_local_glb_update_move_remove_and_fallback(tmp_path):
         model = asset.model_3d
         assert model.visual_id == create_plan.visual_id
         assert model.metadata["license"] == "CC0"
+
+        # ANIMATE starts one track; speed changes retain its identity and stop clears it.
+        animate_plan = runtime.process_nlp_update(_nlp_json(
+            "Make fixture box spin.", intent="instructing"))
+        assert animate_plan.action.value == "ANIMATE"
+        live.update_plan(animate_plan)
+        tracks = generation.instant_engine.animation_engine.status(create_plan.visual_id)["tracks"]
+        assert len(tracks) == 1
+        track_id = tracks[0]["track_id"]
+
+        faster_plan = runtime.process_nlp_update(_nlp_json(
+            "Make fixture box spin faster.", intent="instructing"))
+        assert faster_plan.action.value == "ANIMATE"
+        assert faster_plan.animation.state == "speed_up"
+        live.update_plan(faster_plan)
+        tracks = generation.instant_engine.animation_engine.status(create_plan.visual_id)["tracks"]
+        assert len(tracks) == 1 and tracks[0]["track_id"] == track_id
+        active_track = generation.instant_engine.animation_engine._states[create_plan.visual_id].tracks[track_id]
+        assert active_track.config.speed == 1.25
+
+        stop_plan = runtime.process_nlp_update(_nlp_json(
+            "Stop the animation.", intent="instructing"))
+        assert stop_plan.action.value == "ANIMATE"
+        assert stop_plan.animation.state == "stop"
+        live.update_plan(stop_plan)
+        assert generation.instant_engine.animation_engine.status(create_plan.visual_id)["tracks"] == []
         assert generation.get_job_status("fixture box").provider == "instant_3d"
         assert model.metadata["asset_source"].endswith("fixture-box.glb")
         frame = np.zeros((320, 480, 3), dtype=np.uint8)

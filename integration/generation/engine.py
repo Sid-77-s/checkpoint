@@ -80,6 +80,10 @@ class GenerationEngine:
         self.on_asset_ready = on_asset_ready
         self.on_asset_failed = on_asset_failed
 
+        default_catalogue = self.asset_dir / "catalogue.db"
+        if catalogue_db is None and asset_retriever is None and default_catalogue.is_file():
+            catalogue_db = default_catalogue
+
         # Instantiate instant 3D engine (local-first, zero-cost, immediate)
         self.instant_engine = instant_engine or InstantRepresentationEngine(
             library_dir=self.asset_dir / "models",
@@ -316,6 +320,9 @@ class GenerationEngine:
 
     def stop_animation(self, visual_id: str, track_id: Optional[str] = None) -> bool:
         return self.instant_engine.stop_animation(visual_id, track_id)
+
+    def adjust_animation_speed(self, visual_id: str, factor: float) -> bool:
+        return self.instant_engine.adjust_animation_speed(visual_id, factor)
 
     def set_animation_diagnostic_sink(self, sink) -> None:
         self.instant_engine.set_animation_diagnostic_sink(sink)

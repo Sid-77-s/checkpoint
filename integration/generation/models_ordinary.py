@@ -106,6 +106,8 @@ class OrdinaryObject3DBuilder:
             return self._build_dog(concept)
         elif "person" in clean or "human" in clean or "avatar" in clean or "man" in clean or "woman" in clean:
             return self._build_person(concept)
+        elif "steel ball" in clean or "steel_ball" in clean or "jojo" in clean or "gyro" in clean:
+            return self._build_steel_ball(concept)
         else:
             return self._build_generic_fallback(concept)
 
@@ -500,4 +502,197 @@ class OrdinaryObject3DBuilder:
             root.rotation[1] = t * 0.6
             root.rotation[0] = math.sin(t * 0.8) * 0.2
         return Model3D(concept=concept, root=root, category="3D_OBJECT", animation_fn=_anim, description=f"3D Representation for {concept}")
+
+    @staticmethod
+    def _spherical_band_mesh(
+        radius: float,
+        half_width: float,
+        segs: int,
+        axis: str,
+        color: Tuple[int, int, int],
+        name: str,
+        metallic: float = 0.9,
+        roughness: float = 0.28,
+    ) -> Mesh3D:
+        """Build a curvature-following engraved band hugging a sphere along a great circle."""
+        verts = []
+        faces = []
+        r_outer = radius + 0.008
+        for i in range(segs):
+            phi = 2.0 * math.pi * i / segs
+            cos_p, sin_p = math.cos(phi), math.sin(phi)
+            for sign in (-1.0, 1.0):
+                alpha = sign * half_width
+                ca, sa = math.cos(alpha), math.sin(alpha)
+                if axis == "y":
+                    p = [r_outer * ca * cos_p, r_outer * sa, r_outer * ca * sin_p]
+                elif axis == "x":
+                    p = [r_outer * sa, r_outer * ca * cos_p, r_outer * ca * sin_p]
+                else:
+                    p = [r_outer * ca * cos_p, r_outer * ca * sin_p, r_outer * sa]
+                verts.append(p)
+        for i in range(segs):
+            i_next = (i + 1) % segs
+            a, b = 2 * i, 2 * i + 1
+            c, d = 2 * i_next + 1, 2 * i_next
+            faces.append([a, b, c])
+            faces.append([a, c, d])
+        mat = Material3D(
+            diffuse_color=color,
+            metallic=metallic,
+            roughness=roughness,
+            ambient_coeff=0.42,
+            specular_coeff=0.55,
+            shininess=48.0,
+        )
+        mesh = Mesh3D(vertices=np.array(verts, dtype=np.float32), faces=np.array(faces, dtype=np.int32), material=mat, name=name)
+        mesh.compute_face_normals()
+        return mesh
+
+    @staticmethod
+    def _spherical_medallion_mesh(
+        radius: float,
+        normal_dir: Tuple[float, float, float],
+        angular_radius: float,
+        ring_width: float,
+        segs: int,
+        color: Tuple[int, int, int],
+        name: str,
+        metallic: float = 0.92,
+        roughness: float = 0.2,
+    ) -> Mesh3D:
+        """Build a curved circular medallion ring conforming to the sphere surface."""
+        n = np.array(normal_dir, dtype=np.float32)
+        n = n / max(float(np.linalg.norm(n)), 1e-6)
+        up = np.array([0.0, 1.0, 0.0], dtype=np.float32) if abs(n[1]) < 0.9 else np.array([1.0, 0.0, 0.0], dtype=np.float32)
+        u = np.cross(up, n)
+        u = u / max(float(np.linalg.norm(u)), 1e-6)
+        v = np.cross(n, u)
+
+        r_surf = radius + 0.011
+        verts = []
+        faces = []
+        for i in range(segs):
+            phi = 2.0 * math.pi * i / segs
+            tangent = math.cos(phi) * u + math.sin(phi) * v
+            for ang in (max(0.02, angular_radius - ring_width), angular_radius):
+                pt = r_surf * (math.cos(ang) * n + math.sin(ang) * tangent)
+                verts.append(pt.tolist())
+        for i in range(segs):
+            i_next = (i + 1) % segs
+            a, b = 2 * i, 2 * i + 1
+            c, d = 2 * i_next + 1, 2 * i_next
+            faces.append([a, b, c])
+            faces.append([a, c, d])
+        mat = Material3D(
+            diffuse_color=color,
+            metallic=metallic,
+            roughness=roughness,
+            ambient_coeff=0.45,
+            specular_coeff=0.6,
+            shininess=56.0,
+        )
+        mesh = Mesh3D(vertices=np.array(verts, dtype=np.float32), faces=np.array(faces, dtype=np.int32), material=mat, name=name)
+        mesh.compute_face_normals()
+        return mesh
+
+    def _build_steel_ball(self, concept: str) -> Model3D:
+        """Construct Gyro Zeppeli's emerald-green engraved metallic Steel Ball."""
+        root = ModelNode3D(name="steel_ball_root")
+        radius = 0.58
+
+        # 1. Emerald-green metallic sphere base
+        body = create_uv_sphere(
+            radius=radius,
+            lat_segs=28,
+            lon_segs=36,
+            color=(55, 175, 35),
+            name="steel_ball_body",
+        )
+        body.material.metallic = 0.85
+        body.material.roughness = 0.22
+        body.material.ambient_coeff = 0.45
+        body.material.specular_coeff = 0.65
+        body.material.shininess = 56.0
+        root.add_child(ModelNode3D(name="steel_ball_body_node", mesh=body))
+
+        # 2. Orthogonal great-circle engraved bands following the sphere curvature
+        for axis, bname in (("y", "engraved_band_eq"), ("x", "engraved_band_mx"), ("z", "engraved_band_mz")):
+            band = self._spherical_band_mesh(
+                radius=radius,
+                half_width=0.045,
+                segs=48,
+                axis=axis,
+                color=(22, 90, 18),
+                name=bname,
+                metallic=0.9,
+                roughness=0.34,
+            )
+            root.add_child(ModelNode3D(name=f"{bname}_node", mesh=band))
+
+        # 3. Characteristic curved medallions on the sphere's 6 cardinal faces
+        cardinals = (
+            ("px", (1.0, 0.0, 0.0)),
+            ("nx", (-1.0, 0.0, 0.0)),
+            ("pz", (0.0, 0.0, 1.0)),
+            ("nz", (0.0, 0.0, -1.0)),
+            ("py", (0.0, 1.0, 0.0)),
+            ("ny", (0.0, -1.0, 0.0)),
+        )
+        for tag, ndir in cardinals:
+            outer = self._spherical_medallion_mesh(
+                radius=radius,
+                normal_dir=ndir,
+                angular_radius=0.36,
+                ring_width=0.075,
+                segs=24,
+                color=(85, 225, 120),
+                name=f"engraved_medallion_outer_{tag}",
+                metallic=0.92,
+                roughness=0.18,
+            )
+            inner = self._spherical_medallion_mesh(
+                radius=radius,
+                normal_dir=ndir,
+                angular_radius=0.19,
+                ring_width=0.06,
+                segs=20,
+                color=(20, 80, 18),
+                name=f"engraved_medallion_inner_{tag}",
+                metallic=0.88,
+                roughness=0.32,
+            )
+            root.add_child(ModelNode3D(name=f"medallion_outer_{tag}_node", mesh=outer))
+            root.add_child(ModelNode3D(name=f"medallion_inner_{tag}_node", mesh=inner))
+
+        # 4. Diagonal Spin-energy accent bands
+        for idx, tilt in enumerate((math.radians(45.0), math.radians(-45.0))):
+            accent = self._spherical_band_mesh(
+                radius=radius + 0.002,
+                half_width=0.022,
+                segs=40,
+                axis="y",
+                color=(95, 235, 130),
+                name=f"engraved_band_diag_{idx}",
+                metallic=0.92,
+                roughness=0.2,
+            )
+            root.add_child(ModelNode3D(
+                name=f"engraved_band_diag_{idx}_node",
+                mesh=accent,
+                rotation=np.array([tilt, 0.0, tilt * 0.5], dtype=np.float32),
+            ))
+
+        def _anim(m: Model3D, t: float):
+            root.rotation[1] = t * 1.0
+            root.rotation[0] = 0.25 * math.sin(t * 1.2)
+
+        return Model3D(
+            concept=concept,
+            root=root,
+            category="3D_OBJECT",
+            animation_fn=_anim,
+            description="Gyro Zeppeli's Emerald-Green Engraved Metallic Steel Ball",
+            metadata={"easter_egg": "jojo_steel_ball", "spin_accelerating": True},
+        )
 

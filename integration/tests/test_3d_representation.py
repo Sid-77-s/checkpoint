@@ -579,6 +579,57 @@ def test_renderer_ambient_specular_and_contact_shadow_are_visible():
     assert float(visible.mean()) > 20.0
 
 
+@pytest.mark.parametrize("asset_path", [
+    Path(__file__).parents[2] / "assets" / "starter_pack" / "models" / "traffic_cone.glb",
+    Path(__file__).parents[2] / "assets" / "starter_pack" / "models" / "toy_car.glb",
+    Path(__file__).parent / "fixtures" / "glb_real_world" / "CesiumMilkTruck.glb",
+])
+def test_renderer_contains_real_glb_geometry_and_shadow(asset_path):
+    model = load_glb(asset_path)
+    canvas = np.full((240, 320, 3), 128, dtype=np.uint8)
+    before = canvas.copy()
+    bbox = (0.15, 0.12, 0.78, 0.88)
+
+    assert SoftwareRenderer3D().render(canvas, model, bbox=bbox, t=0.37)
+
+    x1, y1, x2, y2 = (round(bbox[0] * 320), round(bbox[1] * 240),
+                      round(bbox[2] * 320), round(bbox[3] * 240))
+    outside = np.ones(canvas.shape[:2], dtype=bool)
+    outside[y1:y2, x1:x2] = False
+    assert np.array_equal(canvas[outside], before[outside]), asset_path.name
+    assert np.any(canvas[y1:y2, x1:x2] != before[y1:y2, x1:x2]), asset_path.name
+
+
+@pytest.mark.parametrize("bbox", [(0.12, 0.08, 0.46, 0.49), (0.72, 0.64, 1.0, 1.0)])
+def test_renderer_clips_oversized_overlapping_triangle_to_bbox(bbox):
+    mesh = Mesh3D(
+        vertices=np.array([[-4.0, -3.0, 0.0], [4.0, -3.0, 0.0], [0.0, 4.0, 0.0]], dtype=np.float32),
+        faces=np.array([[0, 1, 2]], dtype=np.int32),
+        material=Material3D(diffuse_color=(20, 180, 240), double_sided=True),
+        name="oversized containment test",
+    )
+    overlap = Mesh3D(
+        vertices=np.array([[-2.0, -1.5, 0.1], [2.0, -1.5, 0.1], [0.0, 2.0, 0.1]], dtype=np.float32),
+        faces=np.array([[0, 1, 2]], dtype=np.int32),
+        material=Material3D(diffuse_color=(240, 80, 20), double_sided=True),
+        name="overlap containment test",
+    )
+    root = ModelNode3D(name="root", mesh=mesh)
+    root.add_child(ModelNode3D(name="overlap", mesh=overlap))
+    model = Model3D(concept="oversized containment test", root=root)
+    canvas = np.full((180, 240, 3), 128, dtype=np.uint8)
+    before = canvas.copy()
+
+    assert SoftwareRenderer3D().render(canvas, model, bbox=bbox, t=0.0)
+
+    x1, y1, x2, y2 = (round(bbox[0] * 240), round(bbox[1] * 180),
+                      round(bbox[2] * 240), round(bbox[3] * 180))
+    outside = np.ones(canvas.shape[:2], dtype=bool)
+    outside[y1:y2, x1:x2] = False
+    assert np.array_equal(canvas[outside], before[outside])
+    assert np.any(canvas[y1:y2, x1:x2] != before[y1:y2, x1:x2])
+
+
 # ---------------------------------------------------------------------------
 # 14. Preservation of Existing PNG Rendering
 # ---------------------------------------------------------------------------
