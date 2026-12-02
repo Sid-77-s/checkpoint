@@ -18,7 +18,7 @@ import time
 from pathlib import Path
 from typing import Callable, Dict, Optional, Tuple, Union
 
-from integration.generation.animation_engine import AnimationConfig, AnimationEngine
+from integration.generation.animation_engine import AnimationConfig, AnimationEngine, AnimationType
 from integration.generation.asset_catalogue import LocalAssetPackResolver
 from integration.generation.asset_retrieval import Local3DAssetRetriever
 from integration.generation.model3d import Material3D, Mesh3D, Model3D, ModelNode3D
@@ -362,6 +362,11 @@ class InstantRepresentationEngine:
             self._cache[key] = _clone_model_sharing_geometry(model, concept, f"cache_{key}", 1)
             self._active_visuals[v_id] = model
             self.animation_engine.register(v_id, model)
+            if canonical == "object.steel_ball":
+                self.animation_engine.start(
+                    v_id,
+                    AnimationConfig(type=AnimationType.SPIN, axis="y", speed=1.0, accelerate=True),
+                )
 
         latency = (time.perf_counter() - t0) * 1000.0
         logger.info("Constructed instant 3D model for '%s' [%s] in %.2f ms", key, cat.value, latency)

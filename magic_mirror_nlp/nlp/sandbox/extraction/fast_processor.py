@@ -1,7 +1,58 @@
+import logging
 import re
 import time
 import threading
 import queue
+
+logger = logging.getLogger(__name__)
+
+_STEEL_BALL_ALIASES = (
+    "show me the steel ball",
+    "summon the steel ball",
+    "spin the steel ball",
+    "green steel ball",
+    "the steel ball",
+    "steel ball run",
+    "steel ball",
+    "gyro zeppeli",
+    "gyro",
+    "jojo",
+    "jo jo",
+    "j-o",
+    "joe joe",
+)
+_STEEL_BALL_CONTROL_ALIASES = frozenset({
+    "steel ball", "green steel ball", "steel ball run",
+    "gyro", "gyro zeppeli", "jojo", "jo jo", "j-o", "joe joe",
+})
+_TRIGGER_LEAD_PREFIX = re.compile(
+    r"^(?:hey|show me|activate|summon|spawn|start|spin|create|draw|make)\s+",
+    re.IGNORECASE,
+)
+
+
+def normalize_trigger_text(text: str) -> str:
+    """Normalize whitespace and punctuation while preserving internal hyphens (e.g. J-O)."""
+    cleaned = re.sub(r"[^\w\s-]", " ", text.casefold())
+    cleaned = re.sub(r"\s*-\s*", "-", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned
+
+
+def match_steel_ball_trigger(text: str) -> tuple[str, str] | None:
+    """Return (normalized_text, matched_alias) when text is an explicit Steel Ball trigger."""
+    norm = normalize_trigger_text(text)
+    if not norm:
+        return None
+    for alias in _STEEL_BALL_ALIASES:
+        if norm == alias:
+            return norm, alias
+    stripped = _TRIGGER_LEAD_PREFIX.sub("", norm, count=1).strip()
+    if stripped != norm:
+        for alias in _STEEL_BALL_ALIASES:
+            if stripped == alias:
+                return norm, alias
+    return None
 
 
 _FILLER_PREFIX_RE = re.compile(
@@ -176,6 +227,17 @@ def parse_simple_command(text):
     text_clean = text.strip()
     if not text_clean:
         return None
+    if match_steel_ball_trigger(text_clean) is not None:
+        return _build_nlp_payload(
+            text_clean,
+            "demonstrating",
+            "steel ball",
+            relationships=[
+                {"subject": "steel ball", "predicate": "anchored_on", "object": "hand", "type": "spatial", "confidence": 1.0},
+                {"subject": "steel ball", "predicate": "animation", "object": "spin", "type": "action", "confidence": 1.0},
+            ],
+            explicit_info=["steel ball anchored on hand", "steel ball spin"],
+        )
     work_text, _ = _strip_fillers(text_clean)
     if not work_text:
         return None
@@ -254,7 +316,10 @@ def parse_simple_command(text):
     if not concept_words or len(concept_words) > 4 or any(w in _COLORS for w in concept_words):
         return None
     concept = " ".join(concept_words)
-    if not re.fullmatch(r"[a-z0-9]+(?: [a-z0-9]+){0,3}", concept):
+    if concept in _STEEL_BALL_CONTROL_ALIASES or (modifier == "green" and concept == "steel ball"):
+        concept = "steel ball"
+        modifier = None
+    elif not re.fullmatch(r"[a-z0-9]+(?: [a-z0-9]+){0,3}", concept):
         return None
 
     if verb in {"show me", "visualize", "display", "render", "bring up", "give me", "create", "draw", "make", "show"}:
@@ -301,6 +366,7 @@ class FastProcessor:
         self.active_concept: str | None = None
         self.active_entity_id: str | None = None
         self._state_lock = threading.Lock()
+        self._last_jojo_at: float = 0.0
 
     def parse_command(self, text: str) -> dict | None:
         """Stateful deterministic command parser with sub-ms follow-up resolution."""
@@ -464,6 +530,25 @@ class FastProcessor:
                     fast_state = self.parse_command(text)
                     parse_ms = (time.perf_counter_ns() - started_ns) / 1_000_000
                     if fast_state:
+                        trigger_match = match_steel_ball_trigger(text)
+                        if trigger_match is not None:
+                            norm_text, matched_alias = trigger_match
+                            now_mono = time.monotonic()
+                            if self._last_jojo_at > 0.0 and (now_mono - self._last_jojo_at) < 2.5:
+                                msg = (
+                                    f"[FAST] Duplicate Steel Ball trigger suppressed: "
+                                    f"raw={text!r} normalized={norm_text!r} alias={matched_alias!r}"
+                                )
+                                logger.info(msg)
+                                print(msg)
+                                continue
+                            self._last_jojo_at = now_mono
+                            msg = (
+                                f"[FAST] Steel Ball activated: "
+                                f"raw={text!r} normalized={norm_text!r} alias={matched_alias!r}"
+                            )
+                            logger.info(msg)
+                            print(msg)
                         fast_state["timestamp"] = update.get("timestamp", fast_state["timestamp"])
                         ui_queue.put({"type": "nlp_update", "state": fast_state,
                                       "correlation_id": correlation_id, "parser": "deterministic",

@@ -91,7 +91,7 @@ def test_jojo_word_boundary_no_false_positives(utterance):
 
 
 def test_whisper_prompt_contains_steel_ball_vocabulary_hints():
-    assert "Magic Mirror assistant." in DEFAULT_WHISPER_PROMPT
+    assert "Magic Mirror AR commands:" in DEFAULT_WHISPER_PROMPT
     for hint in ("JoJo", "Gyro Zeppeli", "Steel Ball", "Steel Ball Run"):
         assert hint in DEFAULT_WHISPER_PROMPT
 
@@ -213,14 +213,10 @@ def test_steel_ball_gradual_acceleration_continuous_without_reset(tmp_path):
         assert status["tracks"][0]["type"] == "spin"
 
         # Deterministic sample of the acceleration curve across 0..7s
-        with ae._lock:
-            state = ae._states["steel_ball"]
-            track = next(iter(state.tracks.values()))
-            samples = []
-            for dt in (0.5, 1.5, 2.5, 3.5, 5.0, 6.5, 7.5):
-                ae._restore(state)
-                ae._apply_track(state, track, track.started_at + dt, ae._nodes(model))
-                samples.append(float(model.root.rotation[1]))
+        samples = []
+        for dt in (0.5, 1.5, 2.5, 3.5, 5.0, 6.5, 7.5):
+            ae.apply(dt)
+            samples.append(float(model.root.rotation[1]))
 
         # Angular velocity (delta per second) must monotonically increase up to 6s, then stay high
         deltas = [samples[i + 1] - samples[i] for i in range(len(samples) - 1)]

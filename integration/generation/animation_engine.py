@@ -119,6 +119,7 @@ class AnimationConfig:
         distance: Optional[float] = 0.35,
         target_node: Optional[str] = None,
         pivot_node: Optional[str] = None,
+        accelerate: bool = False,
     ) -> None:
         chosen = type if type is not None else (animation_type if animation_type is not None else AnimationType.NONE)
         self.animation_type: AnimationType = (
@@ -137,6 +138,7 @@ class AnimationConfig:
         self.distance: float = float(distance) if distance is not None else 0.35
         self.target_node: Optional[str] = target_node
         self.pivot_node: Optional[str] = pivot_node
+        self.accelerate: bool = bool(accelerate)
 
     @property
     def type(self) -> AnimationType:
@@ -328,7 +330,19 @@ class AnimationEngine:
             if atype == AnimationType.ROTATE:
                 target.rotation += axis_arr * (sgn * spd * 1.6 * eff_t)
             elif atype == AnimationType.SPIN:
-                target.rotation += axis_arr * (sgn * spd * 2.8 * eff_t)
+                if getattr(cfg, "accelerate", False):
+                    ramp_s = 6.0
+                    w0, w_max = 1.0, 26.0
+                    if eff_t <= ramp_s:
+                        u = eff_t / ramp_s
+                        spin_phase = (w0 * eff_t + (w_max - w0) * ramp_s * (u ** 3 - 0.5 * (u ** 4))) * spd * sgn
+                    else:
+                        theta_ramp = w0 * ramp_s + (w_max - w0) * ramp_s * 0.5
+                        spin_phase = (theta_ramp + w_max * (eff_t - ramp_s)) * spd * sgn
+                    target.rotation += axis_arr * spin_phase
+                    target.rotation[0] += 0.35 * math.sin(eff_t * 1.4)
+                else:
+                    target.rotation += axis_arr * (sgn * spd * 2.8 * eff_t)
             elif atype == AnimationType.ORBIT:
                 ang = sgn * spd * 1.8 * eff_t
                 rad = max(0.15, cfg.distance) * inten

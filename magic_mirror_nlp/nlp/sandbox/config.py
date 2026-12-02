@@ -100,7 +100,8 @@ DEFAULT_WHISPER_PROMPT = os.environ.get(
         "move, put, animate, rotate, spin, bounce, stop, remove, hide, "
         "on my hand, on my head, on the desk. "
         "Concepts: animal, dog, cat, elephant, lion, shark, apple, DNA, oxygen, "
-        "atom, molecule, human heart, brain, volcano, Jupiter, solar system, car."
+        "atom, molecule, human heart, brain, volcano, Jupiter, solar system, car. "
+        "JoJo, Gyro Zeppeli, Steel Ball, Steel Ball Run."
     ),
 )
 
