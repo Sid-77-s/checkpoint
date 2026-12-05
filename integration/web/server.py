@@ -87,6 +87,7 @@ class MirrorRequestHandler(BaseHTTPRequestHandler):
     """HTTP/1.1 handler for Magic Mirror APIs, MJPEG, SSE, and static frontend files."""
 
     protocol_version = "HTTP/1.1"
+    disable_nagle_algorithm = True
     server: MirrorHttpServer  # type: ignore[assignment]
 
     def log_message(self, format: str, *args: Any) -> None:
@@ -302,14 +303,12 @@ class MirrorRequestHandler(BaseHTTPRequestHandler):
             self.close_connection = True
 
     def _write_mjpeg_part(self, jpeg: bytes) -> None:
-        header = (
-            "--frame\r\n"
-            "Content-Type: image/jpeg\r\n"
-            f"Content-Length: {len(jpeg)}\r\n\r\n"
-        ).encode("ascii")
-        self.wfile.write(header)
-        self.wfile.write(jpeg)
-        self.wfile.write(b"\r\n")
+        part = (
+            f"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: {len(jpeg)}\r\n\r\n".encode("ascii")
+            + jpeg
+            + b"\r\n"
+        )
+        self.wfile.write(part)
         self.wfile.flush()
 
     def _handle_sse_events(self) -> None:

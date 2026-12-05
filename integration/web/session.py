@@ -7,6 +7,7 @@ GenerationEngine/SoftwareRenderer3D) for HTTP/MJPEG/SSE streaming.
 from __future__ import annotations
 
 import dataclasses
+import inspect
 import json
 import logging
 import math
@@ -87,6 +88,99 @@ def _slugify_concept(concept: str) -> str:
     return slug or "concept"
 
 
+class _DisplayOpportunitySmoother:
+    """Display-rate exponential smoother for VisualOpportunity bounding boxes.
+
+    Runs at video/render cadence (~30 Hz) on top of 10-15 Hz perception outputs,
+    eliminating deadband stair-stepping and 100 ms teleportation while preserving
+    immediate snapping for UI pins, explicit test injections, and transitions
+    from unavailable.
+    """
+
+    def __init__(self, tau: float = 0.055) -> None:
+        self._tau = float(tau)
+        self.smoothed_bbox: Optional[Tuple[float, float, float, float]] = None
+        self.last_ts: Optional[float] = None
+        self.last_override_key: Optional[Tuple[str, Tuple[float, float]]] = None
+
+    def reset(self) -> None:
+        self.smoothed_bbox = None
+        self.last_ts = None
+        self.last_override_key = None
+
+    def smooth(
+        self,
+        opp: Optional[VisualOpportunity],
+        *,
+        capture_timestamp: Optional[float] = None,
+        override_key: Optional[Tuple[str, Tuple[float, float]]] = None,
+        force_snap: bool = False,
+    ) -> Optional[VisualOpportunity]:
+        if opp is None or not opp.available or opp.bbox is None:
+            self.reset()
+            self.last_override_key = override_key
+            return opp
+
+        if (
+            capture_timestamp is not None
+            and isinstance(capture_timestamp, (int, float))
+            and math.isfinite(capture_timestamp)
+        ):
+            cand_ts = float(capture_timestamp)
+            if self.last_ts is None or cand_ts > self.last_ts:
+                ts = cand_ts
+            else:
+                ts = time.monotonic()
+        else:
+            ts = time.monotonic()
+
+        target_bbox = (
+            float(opp.bbox[0]),
+            float(opp.bbox[1]),
+            float(opp.bbox[2]),
+            float(opp.bbox[3]),
+        )
+
+        if override_key is not None:
+            self.smoothed_bbox = target_bbox
+            self.last_ts = ts
+            self.last_override_key = override_key
+            return opp
+
+        snap = force_snap or (self.smoothed_bbox is None) or (self.last_override_key is not None)
+        if snap:
+            self.smoothed_bbox = target_bbox
+            self.last_ts = ts
+            self.last_override_key = None
+            return opp
+
+        dt = max(0.0, min(0.1, ts - self.last_ts)) if self.last_ts is not None else 0.0
+        alpha = 1.0 - math.exp(-dt / self._tau) if dt > 0.0 else 0.35
+
+        prev = self.smoothed_bbox
+        assert prev is not None
+        sx1 = prev[0] + alpha * (target_bbox[0] - prev[0])
+        sy1 = prev[1] + alpha * (target_bbox[1] - prev[1])
+        sx2 = prev[2] + alpha * (target_bbox[2] - prev[2])
+        sy2 = prev[3] + alpha * (target_bbox[3] - prev[3])
+        smoothed = (sx1, sy1, sx2, sy2)
+
+        self.smoothed_bbox = smoothed
+        self.last_ts = ts
+        self.last_override_key = None
+
+        center = ((sx1 + sx2) * 0.5, (sy1 + sy2) * 0.5)
+        width = sx2 - sx1
+        height = sy2 - sy1
+        return dataclasses.replace(
+            opp,
+            bbox=smoothed,
+            center=center,
+            width=width,
+            height=height,
+        )
+
+
 class LiveMirrorSession:
     """Thread-safe lifecycle owner for the Magic Mirror web streaming session."""
 
@@ -119,32 +213,36 @@ class LiveMirrorSession:
         self._nlp_starter = nlp_starter
         self._injected_qwen = qwen_extractor
 
-        # Reuse shared demo AssetStore / GenerationEngine when active, or create clean session instances
-        self.asset_store: ConceptAssetStore = (
-            asset_store if asset_store is not None else _demo._ASSET_STORE
-        )
+        # Own per-session ConceptAssetStore and GenerationEngine when neither is injected
+        if asset_store is not None:
+            self.asset_store: ConceptAssetStore = asset_store
+        elif generation_engine is not None and getattr(generation_engine, "asset_store", None) is not None:
+            self.asset_store = generation_engine.asset_store
+        else:
+            self.asset_store = ConceptAssetStore(asset_dir=_ROOT / "assets")
+
         if generation_engine is not None:
             self.gen_engine: GenerationEngine = generation_engine
         else:
-            demo_engine = getattr(_demo, "_GEN_ENGINE", None)
-            demo_shutdown = bool(
-                demo_engine is None
-                or getattr(getattr(demo_engine, "_executor", None), "_shutdown", False)
+            cat_db = _ROOT / "assets" / "catalogue.db"
+            self.gen_engine = GenerationEngine(
+                asset_store=self.asset_store,
+                asset_dir=_ROOT / "assets",
+                catalogue_db=cat_db if cat_db.is_file() else None,
             )
-            if not demo_shutdown and asset_store is None:
-                self.gen_engine = demo_engine
-            else:
-                cat_db = _ROOT / "assets" / "catalogue.db"
-                self.gen_engine = GenerationEngine(
-                    asset_store=self.asset_store,
-                    asset_dir=_ROOT / "assets",
-                    catalogue_db=cat_db if cat_db.is_file() else None,
-                )
 
-        # Locks & lifecycle events
+        # Locks & lifecycle events (strict acyclic hierarchy:
+        # _camera_lifecycle_lock -> _runtime_lock -> _state_lock -> _render_lock -> _frame_cond;
+        # leaf locks: _perc_lock, _pipeline_lock, _sub_lock; standalone _render_cond)
+        self._camera_lifecycle_lock = threading.Lock()
         self._runtime_lock = threading.RLock()
         self._state_lock = threading.RLock()
-        self._camera_lifecycle_lock = threading.Lock()
+        self._render_lock = threading.RLock()
+        self._frame_cond = threading.Condition()
+        self._render_cond = threading.Condition()
+        self._perc_lock = threading.Lock()
+        self._pipeline_lock = threading.Lock()
+        self._sub_lock = threading.Lock()
         self._stop_event = threading.Event()
         self._started = False
         self._stopped = False
@@ -168,33 +266,45 @@ class LiveMirrorSession:
         self.camera: Optional[Any] = None
         self.reader: Optional[Any] = None
         self.pipeline: Optional[Any] = None
+        self._pipeline_sig_target: Optional[Any] = None
+        self._pipeline_accepts_concept_label: bool = False
 
         # Worker threads
         self._video_thread: Optional[threading.Thread] = None
+        self._render_thread: Optional[threading.Thread] = None
         self._perc_thread: Optional[threading.Thread] = None
         self._ui_thread: Optional[threading.Thread] = None
-        self._perc_lock = threading.Lock()
         self._perc_event = threading.Event()
         self._latest_perc_frame: Optional[CapturedFrame] = None
         self._shared_scene: Optional[SceneState] = None
         self._last_raw_frame: Optional[np.ndarray] = None
+        self._last_raw_timestamp: Optional[float] = None
+        self._last_raw_seq: int = 0
         self._last_frame_id: int = 0
+        self._raw_frame_seq: int = 0
+        self._published_raw_seq: int = 0
 
-        # MJPEG frame buffer
-        self._frame_cond = threading.Condition()
+        # Non-blocking render slot & MJPEG frame buffer
+        self._pending_render: Optional[Tuple[int, np.ndarray, float]] = None
+        self._latest_rendered_bgr: Optional[np.ndarray] = None
+        self._latest_rendered_seq: int = 0
+        self._latest_jpeg_seq: int = 0
         self._latest_jpeg: Optional[bytes] = None
         self._frame_seq: int = 0
+        self._opp_smoother = _DisplayOpportunitySmoother()
+        self._smoother_force_snap: bool = False
 
         # SSE subscribers & MJPEG client tracking
-        self._sub_lock = threading.Lock()
         self._subscribers: List[queue.Queue] = []
         self._mjpeg_clients: int = 0
 
         # Anchor override & snapshot state
         self._anchor_override: Optional[Tuple[str, Tuple[float, float]]] = None
         self._pointing_spot: Tuple[float, float] = (0.68, 0.44)
+        self._vision_seq: int = 0
         self._last_vision_emit: float = 0.0
         self._last_vision_signature: Optional[Tuple[Any, ...]] = None
+        self._last_vision_state_sig: Optional[Tuple[Any, ...]] = None
         self._pending_pipeline_meta: Optional[Tuple[str, str, str]] = None
 
         self._transcript_state: Dict[str, Any] = {
@@ -211,6 +321,7 @@ class LiveMirrorSession:
             "parser": "none",
         }
         self._vision_state: Dict[str, Any] = {
+            "seq": 0,
             "frame_id": 0,
             "left_hand_gesture": "none",
             "right_hand_gesture": "none",
@@ -270,9 +381,13 @@ class LiveMirrorSession:
             return
         self._stopped = True
         self._stop_event.set()
-        self._perc_event.set()
+        with self._perc_lock:
+            self._perc_event.set()
 
-        # Wake all MJPEG and SSE stream handlers immediately
+        # Wake render thread and all MJPEG/SSE stream handlers immediately
+        with self._render_cond:
+            self._pending_render = None
+            self._render_cond.notify_all()
         with self._frame_cond:
             self._frame_cond.notify_all()
         with self._sub_lock:
@@ -290,7 +405,7 @@ class LiveMirrorSession:
                         pass
 
         # Join worker threads
-        for t in (self._video_thread, self._perc_thread, self._ui_thread):
+        for t in (self._video_thread, self._render_thread, self._perc_thread, self._ui_thread):
             if t is not None and t.is_alive() and t is not threading.current_thread():
                 t.join(timeout=2.0)
 
@@ -337,8 +452,8 @@ class LiveMirrorSession:
                 logger.debug("Camera release error: %s", exc)
             self.camera = None
 
-        # Shut down GenerationEngine worker pools
-        if self.gen_engine is not None:
+        # Shut down per-session GenerationEngine worker pools (never _demo._GEN_ENGINE)
+        if self.gen_engine is not None and self.gen_engine is not getattr(_demo, "_GEN_ENGINE", None):
             try:
                 self.gen_engine.shutdown(wait=False)
             except Exception as exc:
@@ -378,16 +493,24 @@ class LiveMirrorSession:
 
     def _start_perception_pipeline(self) -> None:
         if self._scene_builder_factory is not None:
-            self.pipeline = self._scene_builder_factory()
-            if hasattr(self.pipeline, "open"):
-                self.pipeline.open()
+            try:
+                self.pipeline = self._scene_builder_factory()
+                if hasattr(self.pipeline, "open"):
+                    self.pipeline.open()
+            except Exception as exc:
+                logger.warning("SceneBuilder factory failed to init (%s). Running without perception.", exc)
+                self.pipeline = None
             return
         if not self.auto_start_hardware:
             self.pipeline = None
             return
-        pipeline = SceneBuilder(yolo_interval_ms=100.0)
-        pipeline.open()
-        self.pipeline = pipeline
+        try:
+            pipeline = SceneBuilder(yolo_interval_ms=100.0)
+            pipeline.open()
+            self.pipeline = pipeline
+        except Exception as exc:
+            logger.warning("SceneBuilder failed to init (%s). Running without perception.", exc)
+            self.pipeline = None
 
     def _wrap_audio_queue_with_mute_gate(self, audio_q: queue.Queue) -> None:
         orig_put = audio_q.put
@@ -413,32 +536,55 @@ class LiveMirrorSession:
                 self.deep_proc.start_processing(self.nlp_queue, self.ui_queue)
             return
 
-        from audio.microphone import MicrophoneInput
-        from asr.whisper_transcriber import WhisperTranscriber
-        from extraction.qwen_extractor import QwenExtractor
+        mic = None
+        asr = None
+        try:
+            from audio.microphone import MicrophoneInput
+            from asr.whisper_transcriber import WhisperTranscriber
 
-        self.mic = MicrophoneInput(device_index=self.mic_device)
-        self._wrap_audio_queue_with_mute_gate(self.mic.audio_queue)
+            mic = MicrophoneInput(device_index=self.mic_device)
+            self._wrap_audio_queue_with_mute_gate(mic.audio_queue)
 
-        self.asr = WhisperTranscriber(
-            model_size=DEFAULT_WHISPER_MODEL,
-            device=DEFAULT_WHISPER_DEVICE,
-            compute_type=DEFAULT_WHISPER_COMPUTE_TYPE,
-            device_index=self.mic_device,
-        )
+            asr = WhisperTranscriber(
+                model_size=DEFAULT_WHISPER_MODEL,
+                device=DEFAULT_WHISPER_DEVICE,
+                compute_type=DEFAULT_WHISPER_COMPUTE_TYPE,
+                device_index=self.mic_device,
+            )
 
-        self.deep_proc = self._injected_qwen or QwenExtractor(model_name=self.model_name)
-        if hasattr(self.deep_proc, "warmup"):
-            threading.Thread(
-                target=self.deep_proc.warmup,
-                daemon=True,
-                name="mirror-qwen-warmup",
-            ).start()
+            mic.start_listening()
+            asr.start_transcribing(mic.audio_queue, self.text_queue)
+            self.mic = mic
+            self.asr = asr
+        except Exception as exc:
+            logger.warning("Microphone/Whisper failed to init (%s). Running without voice capture.", exc)
+            if mic is not None:
+                try:
+                    mic.stop_listening()
+                except Exception:
+                    pass
+            self.mic = None
+            self.asr = None
+            with self._state_lock:
+                self._mic_enabled = False
+                self._hardware_state["mic_active"] = False
+                self._hardware_state["mic_label"] = "Microphone Unavailable"
 
-        self.mic.start_listening()
-        self.asr.start_transcribing(self.mic.audio_queue, self.text_queue)
-        self.fast_proc.start_processing(self.text_queue, self.nlp_queue, self.ui_queue)
-        self.deep_proc.start_processing(self.nlp_queue, self.ui_queue)
+        try:
+            from extraction.qwen_extractor import QwenExtractor
+
+            self.deep_proc = self._injected_qwen or QwenExtractor(model_name=self.model_name)
+            if hasattr(self.deep_proc, "warmup"):
+                threading.Thread(
+                    target=self.deep_proc.warmup,
+                    daemon=True,
+                    name="mirror-qwen-warmup",
+                ).start()
+
+            self.fast_proc.start_processing(self.text_queue, self.nlp_queue, self.ui_queue)
+            self.deep_proc.start_processing(self.nlp_queue, self.ui_queue)
+        except Exception as exc:
+            logger.warning("NLP processor pipeline failed to init (%s).", exc)
 
     def _start_worker_threads(self) -> None:
         self._ui_thread = threading.Thread(
@@ -457,6 +603,12 @@ class LiveMirrorSession:
             self._perc_thread.start()
 
         if self.reader is not None:
+            self._render_thread = threading.Thread(
+                target=self._render_thread_loop,
+                daemon=True,
+                name="mirror-render",
+            )
+            self._render_thread.start()
             self._video_thread = threading.Thread(
                 target=self._video_loop,
                 daemon=True,
@@ -623,21 +775,35 @@ class LiveMirrorSession:
             "region_label": opp.region_label if opp else None,
         }
 
+        placement_mode = "FREE_SPACE"
+        if self.pipeline is not None and hasattr(self.pipeline, "opportunity_detector"):
+            with self._pipeline_lock:
+                placement_mode = getattr(self.pipeline.opportunity_detector, "placement_mode", "FREE_SPACE")
+
         with self._state_lock:
             if self._anchor_override is not None:
                 anchor_mode = self._anchor_override[0]
                 anchor_locked = True
+                if anchor_mode == "pointing":
+                    self._pointing_spot = self._anchor_override[1]
             else:
-                if self._vision_state.get("anchor_mode") == "hand":
+                anchor_mode = self._opp_to_anchor_mode(opp)
+                if placement_mode == "ON_HAND" and (
+                    opp is None or opp.type != VisionVisualOpportunityType.POINTING_TARGET
+                ):
                     anchor_mode = "hand"
-                else:
-                    anchor_mode = self._opp_to_anchor_mode(opp)
                 anchor_locked = bool(opp.anchor_locked) if opp else False
+                if (
+                    opp is not None
+                    and opp.available
+                    and opp.type == VisionVisualOpportunityType.POINTING_TARGET
+                    and opp.center is not None
+                ):
+                    self._pointing_spot = (float(opp.center[0]), float(opp.center[1]))
 
-            if self._anchor_override is not None and self._anchor_override[0] == "pointing":
-                self._pointing_spot = self._anchor_override[1]
-
+            self._vision_seq += 1
             vision_payload = {
+                "seq": self._vision_seq,
                 "frame_id": int(scene_state.frame_id),
                 "left_hand_gesture": left_g,
                 "right_hand_gesture": right_g,
@@ -648,42 +814,71 @@ class LiveMirrorSession:
             }
             self._vision_state = vision_payload
 
-            sig = (
+            state_sig = (
                 left_g,
                 right_g,
                 anchor_mode,
                 anchor_locked,
-                tuple(vision_payload["pointing_spot"]),
                 opp_dict["available"],
                 opp_dict["type"],
                 opp_dict["region_label"],
             )
+            bbox_sig = tuple(round(float(v), 3) for v in opp_dict["bbox"]) if opp_dict["bbox"] else None
+            spot_sig = (
+                round(float(self._pointing_spot[0]), 3),
+                round(float(self._pointing_spot[1]), 3),
+            )
+            full_sig = (state_sig, spot_sig, bbox_sig)
+
             now = time.monotonic()
-            should_emit = force_emit or (sig != self._last_vision_signature) or ((now - self._last_vision_emit) >= 0.1)
+            state_changed = state_sig != self._last_vision_state_sig
+            motion_due = (full_sig != self._last_vision_signature) and ((now - self._last_vision_emit) >= 0.1)
+            should_emit = force_emit or state_changed or motion_due
             if should_emit:
-                self._last_vision_signature = sig
+                self._last_vision_state_sig = state_sig
+                self._last_vision_signature = full_sig
                 self._last_vision_emit = now
 
         if should_emit:
             self._broadcast("vision", vision_payload)
 
+    def _process_pipeline_frame(self, pf: CapturedFrame, concept_label: Optional[str]) -> Any:
+        if self.pipeline is None:
+            return None
+        if self._pipeline_sig_target is not self.pipeline:
+            try:
+                sig = inspect.signature(self.pipeline.process)
+                self._pipeline_accepts_concept_label = (
+                    "concept_label" in sig.parameters
+                    or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+                )
+            except (ValueError, TypeError):
+                self._pipeline_accepts_concept_label = False
+            self._pipeline_sig_target = self.pipeline
+
+        with self._pipeline_lock:
+            if self._pipeline_accepts_concept_label:
+                return self.pipeline.process(pf, concept_label=concept_label)
+            return self.pipeline.process(pf)
+
     def _perception_loop(self) -> None:
         while not self._stop_event.is_set():
             if not self._perc_event.wait(timeout=0.05):
                 continue
-            self._perc_event.clear()
             if self._stop_event.is_set():
                 break
 
             with self._perc_lock:
+                self._perc_event.clear()
                 pf = self._latest_perc_frame
                 self._latest_perc_frame = None
             if pf is None or self.pipeline is None:
                 continue
 
             try:
-                result, *_ = self.pipeline.process(pf)
                 _, _, _, _, _, _, active_concept = self.live_state.snapshot()
+                proc_out = self._process_pipeline_frame(pf, active_concept)
+                result = proc_out[0] if isinstance(proc_out, tuple) else proc_out
                 result = self._apply_anchor_override(result, active_concept=active_concept)
                 with self._perc_lock:
                     self._shared_scene = result
@@ -698,34 +893,82 @@ class LiveMirrorSession:
         self,
         bgr_frame: np.ndarray,
         scene_state: Optional[SceneState],
+        *,
+        raw_seq: Optional[int] = None,
+        capture_timestamp: Optional[float] = None,
+        encode_now: bool = True,
+        force_snap: bool = False,
+        require_camera_enabled: bool = False,
     ) -> None:
         _, _, _, _, _, plan, active_concept = self.live_state.snapshot()
+        with self._state_lock:
+            override_key = self._anchor_override
+            fallback_frame_id = self._last_frame_id
         effective_scene = self._apply_anchor_override(scene_state, active_concept=active_concept)
 
-        _draw_visual_opportunity._frame_id = effective_scene.frame_id if effective_scene else self._last_frame_id
-        _draw_visual_opportunity._active_visual_id = plan.visual_id if plan else None
-
         frame = bgr_frame.copy()
-        try:
-            _draw_visual_opportunity(
-                frame,
-                effective_scene,
-                concept_label=active_concept,
-                asset_store=self.asset_store,
+        with self._render_lock:
+            if require_camera_enabled and not self._camera_enabled:
+                return
+            if raw_seq is not None and raw_seq < self._published_raw_seq:
+                return
+
+            snap_now = force_snap or self._smoother_force_snap
+            self._smoother_force_snap = False
+
+            if effective_scene is not None:
+                smoothed_opp = self._opp_smoother.smooth(
+                    effective_scene.visual_opportunity,
+                    capture_timestamp=capture_timestamp,
+                    override_key=override_key,
+                    force_snap=snap_now,
+                )
+                if smoothed_opp is not effective_scene.visual_opportunity:
+                    effective_scene = dataclasses.replace(effective_scene, visual_opportunity=smoothed_opp)
+            else:
+                self._opp_smoother.smooth(
+                    None,
+                    capture_timestamp=capture_timestamp,
+                    override_key=override_key,
+                    force_snap=snap_now,
+                )
+
+            _draw_visual_opportunity._frame_id = (
+                effective_scene.frame_id if effective_scene else fallback_frame_id
             )
-        except Exception as exc:
-            logger.warning("Visual opportunity draw error: %s", exc)
+            _draw_visual_opportunity._active_visual_id = plan.visual_id if plan else None
 
-        # NOTE: Never call _draw_integration_hud in web-streaming mode.
-        ok, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 82])
-        if ok:
-            jpg_bytes = buf.tobytes()
-            with self._frame_cond:
-                self._latest_jpeg = jpg_bytes
-                self._frame_seq += 1
-                self._frame_cond.notify_all()
+            try:
+                _draw_visual_opportunity(
+                    frame,
+                    effective_scene,
+                    concept_label=active_concept,
+                    asset_store=self.asset_store,
+                )
+            except Exception as exc:
+                logger.warning("Visual opportunity draw error: %s", exc)
 
-    def _render_paused_frame(self) -> None:
+            # NOTE: Never call _draw_integration_hud in web-streaming mode.
+            if raw_seq is not None:
+                self._published_raw_seq = raw_seq
+            self._latest_rendered_bgr = frame
+            self._latest_rendered_seq += 1
+            rendered_seq = self._latest_rendered_seq
+
+            with self._sub_lock:
+                has_mjpeg_clients = self._mjpeg_clients > 0
+
+            if encode_now or has_mjpeg_clients:
+                ok, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 80])
+                if ok:
+                    jpg_bytes = buf.tobytes()
+                    with self._frame_cond:
+                        self._latest_jpeg = jpg_bytes
+                        self._latest_jpeg_seq = rendered_seq
+                        self._frame_seq += 1
+                        self._frame_cond.notify_all()
+
+    def _render_paused_frame(self, pause_raw_seq: Optional[int] = None) -> None:
         canvas = np.full((480, 640, 3), 22, dtype=np.uint8)
         cv2.rectangle(canvas, (20, 20), (620, 460), (90, 90, 90), 2)
         cv2.putText(
@@ -748,12 +991,43 @@ class LiveMirrorSession:
             1,
             cv2.LINE_AA,
         )
-        ok, buf = cv2.imencode(".jpg", canvas, [cv2.IMWRITE_JPEG_QUALITY, 82])
-        if ok:
-            with self._frame_cond:
-                self._latest_jpeg = buf.tobytes()
-                self._frame_seq += 1
-                self._frame_cond.notify_all()
+        with self._render_lock:
+            if pause_raw_seq is not None and pause_raw_seq > self._published_raw_seq:
+                self._published_raw_seq = pause_raw_seq
+            self._latest_rendered_bgr = canvas
+            self._latest_rendered_seq += 1
+            rendered_seq = self._latest_rendered_seq
+            ok, buf = cv2.imencode(".jpg", canvas, [cv2.IMWRITE_JPEG_QUALITY, 80])
+            if ok:
+                jpg_bytes = buf.tobytes()
+                with self._frame_cond:
+                    self._latest_jpeg = jpg_bytes
+                    self._latest_jpeg_seq = rendered_seq
+                    self._frame_seq += 1
+                    self._frame_cond.notify_all()
+
+    def _render_thread_loop(self) -> None:
+        while not self._stop_event.is_set():
+            with self._render_cond:
+                while self._pending_render is None and not self._stop_event.is_set():
+                    self._render_cond.wait(timeout=0.1)
+                if self._stop_event.is_set():
+                    break
+                item = self._pending_render
+                self._pending_render = None
+            if item is None:
+                continue
+            raw_seq, raw_frame, capture_ts = item
+            with self._perc_lock:
+                scene = self._shared_scene
+            self._render_and_publish_frame(
+                raw_frame,
+                scene,
+                raw_seq=raw_seq,
+                capture_timestamp=capture_ts,
+                encode_now=False,
+                require_camera_enabled=True,
+            )
 
     def _video_loop(self) -> None:
         while not self._stop_event.is_set():
@@ -764,11 +1038,44 @@ class LiveMirrorSession:
                 time.sleep(0.05)
                 continue
 
-            frame_data = reader.read_latest(timeout=0.05)
+            frame_data = reader.read_latest(timeout=0.03)
             if frame_data is None:
                 continue
 
-            self.push_frame(frame_data.image, frame_id=frame_data.frame_id, capture_timestamp=frame_data.capture_timestamp, flip=True)
+            img = frame_data.image
+            if img is None or img.size == 0:
+                continue
+            cv2.flip(img, 1, dst=img)
+
+            fid = int(frame_data.frame_id)
+            ts = (
+                float(frame_data.capture_timestamp)
+                if frame_data.capture_timestamp is not None
+                else time.monotonic()
+            )
+
+            with self._state_lock:
+                if not self._camera_enabled:
+                    continue
+                self._raw_frame_seq += 1
+                raw_seq = self._raw_frame_seq
+                self._last_frame_id = fid
+                self._last_raw_frame = img
+                self._last_raw_timestamp = ts
+                self._last_raw_seq = raw_seq
+
+            if self.pipeline is not None:
+                with self._perc_lock:
+                    self._latest_perc_frame = CapturedFrame(
+                        frame_id=fid,
+                        capture_timestamp=ts,
+                        image=img.copy(),
+                    )
+                    self._perc_event.set()
+
+            with self._render_cond:
+                self._pending_render = (raw_seq, img, ts)
+                self._render_cond.notify()
 
     def push_frame(
         self,
@@ -778,10 +1085,11 @@ class LiveMirrorSession:
         capture_timestamp: Optional[float] = None,
         flip: bool = False,
     ) -> None:
-        """Process/render a BGR frame and update the MJPEG stream (used by video loop & tests)."""
+        """Process/render a BGR frame and update the MJPEG stream (used by deterministic callers & tests)."""
         if bgr_frame is None or bgr_frame.size == 0:
             return
         frame = cv2.flip(bgr_frame, 1) if flip else bgr_frame.copy()
+        ts = float(capture_timestamp) if capture_timestamp is not None else time.monotonic()
         with self._state_lock:
             if frame_id is None:
                 self._last_frame_id += 1
@@ -789,9 +1097,11 @@ class LiveMirrorSession:
             else:
                 fid = int(frame_id)
                 self._last_frame_id = fid
+            self._raw_frame_seq += 1
+            raw_seq = self._raw_frame_seq
             self._last_raw_frame = frame
-
-        ts = capture_timestamp if capture_timestamp is not None else time.monotonic()
+            self._last_raw_timestamp = ts
+            self._last_raw_seq = raw_seq
 
         if self.pipeline is not None:
             with self._perc_lock:
@@ -801,12 +1111,18 @@ class LiveMirrorSession:
                     image=frame.copy(),
                 )
                 last_scene = self._shared_scene
-            self._perc_event.set()
+                self._perc_event.set()
         else:
             with self._perc_lock:
                 last_scene = self._shared_scene
 
-        self._render_and_publish_frame(frame, last_scene)
+        self._render_and_publish_frame(
+            frame,
+            last_scene,
+            raw_seq=raw_seq,
+            capture_timestamp=ts,
+            encode_now=True,
+        )
 
     def ingest_scene_state(self, scene_state: SceneState) -> None:
         """Deterministic helper for injecting a SceneState (applies _anchor_override first)."""
@@ -820,8 +1136,20 @@ class LiveMirrorSession:
             self._update_vision_snapshot_from_scene(effective, force_emit=True)
         with self._state_lock:
             raw = self._last_raw_frame
+            raw_seq = self._last_raw_seq
+            raw_ts = self._last_raw_timestamp
         if raw is not None:
-            self._render_and_publish_frame(raw, effective)
+            self._render_and_publish_frame(
+                raw,
+                effective,
+                raw_seq=raw_seq,
+                capture_timestamp=raw_ts,
+                encode_now=True,
+                force_snap=True,
+            )
+        else:
+            with self._render_lock:
+                self._smoother_force_snap = True
 
     # ------------------------------------------------------------------
     # NLP & Fusion Callbacks
@@ -835,6 +1163,21 @@ class LiveMirrorSession:
         with self.fast_proc._state_lock:
             self.fast_proc.active_concept = concept
             self.fast_proc.active_entity_id = entity_id
+
+    def _sync_deep_proc_state(self, state_dict: Optional[Dict[str, Any]]) -> None:
+        dp = self.deep_proc
+        if dp is None:
+            return
+        if state_dict is None:
+            if hasattr(dp, "clear_current_state"):
+                dp.clear_current_state()
+            elif hasattr(dp, "current_state"):
+                dp.current_state = {}
+        else:
+            if hasattr(dp, "set_current_state"):
+                dp.set_current_state(state_dict)
+            elif hasattr(dp, "current_state"):
+                dp.current_state = dict(state_dict)
 
     def _clear_prior_active_visuals_locked(self, keep_visual_id: Optional[str] = None) -> None:
         """Must be called with self._runtime_lock held."""
@@ -872,6 +1215,77 @@ class LiveMirrorSession:
                 self._sync_fast_proc_active(active_concept, active_visual_id)
 
         parser, source, utterance = self._pending_pipeline_meta or ("semantic", "whisper", "")
+
+        # Voice/NLP override clearing: MOVE, REMOVE, or CREATE with explicit spoken anchor
+        rels = list(getattr(plan.semantic_state, "relationships", []) or []) if plan.semantic_state else []
+        anchored_rel = next((str(r) for r in rels if "_anchored_on_" in str(r).lower()), None)
+        explicit_spoken_anchor = anchored_rel is not None
+        should_clear_override = (
+            source != "atlas"
+            and parser != "atlas"
+            and (
+                plan.action in (ActionType.MOVE, ActionType.REMOVE)
+                or (plan.action == ActionType.CREATE and explicit_spoken_anchor)
+            )
+        )
+        vision_override_payload: Optional[Dict[str, Any]] = None
+        if should_clear_override:
+            target_anchor_mode = "auto"
+            placement_mode = "FREE_SPACE"
+            if anchored_rel is not None:
+                anchor_target = anchored_rel.lower().rsplit("_anchored_on_", 1)[-1].strip()
+                if anchor_target == "hand":
+                    target_anchor_mode = "hand"
+                    placement_mode = "ON_HAND"
+            elif (
+                plan.action == ActionType.MOVE
+                and plan.spatial is not None
+                and plan.spatial.anchor_type == AnchorType.HAND
+            ):
+                target_anchor_mode = "hand"
+                placement_mode = "ON_HAND"
+
+            if self.pipeline is not None and hasattr(self.pipeline, "opportunity_detector"):
+                with self._pipeline_lock:
+                    self.pipeline.opportunity_detector.set_placement_mode(placement_mode)
+                    if placement_mode == "FREE_SPACE":
+                        self.pipeline.opportunity_detector.reset_placement()
+
+            with self._state_lock:
+                had_override = self._anchor_override is not None
+                self._anchor_override = None
+                self._vision_seq += 1
+                self._vision_state["seq"] = self._vision_seq
+                self._vision_state["anchor_mode"] = target_anchor_mode
+                self._vision_state["anchor_locked"] = False
+                if had_override:
+                    self._vision_state["visual_opportunity"] = {
+                        "available": False,
+                        "type": None,
+                        "bbox": None,
+                        "center": None,
+                        "region_label": None,
+                    }
+                    self._last_vision_state_sig = None
+                    self._last_vision_signature = None
+                    self._last_vision_emit = 0.0
+                    vision_override_payload = json.loads(json.dumps(self._vision_state))
+
+            if had_override:
+                with self._perc_lock:
+                    if (
+                        self._shared_scene is not None
+                        and self._shared_scene.visual_opportunity is not None
+                        and self._shared_scene.visual_opportunity.source in ("ui_pointing", "ui_desk")
+                    ):
+                        self._shared_scene = dataclasses.replace(self._shared_scene, visual_opportunity=None)
+                with self._render_lock:
+                    self._smoother_force_snap = True
+
+        if plan.action == ActionType.REMOVE and source != "atlas":
+            self.runtime.engine.synchronizer.nlp_buffer.clear()
+            self._sync_deep_proc_state(None)
+
         with self._state_lock:
             nlp_snap = dict(self._nlp_state)
             nlp_snap["parser"] = parser
@@ -887,6 +1301,9 @@ class LiveMirrorSession:
             }
             self._timeline.append(timeline_entry)
 
+        if vision_override_payload is not None:
+            self._broadcast("vision", vision_override_payload)
+
         self._broadcast(
             "pipeline",
             {
@@ -899,6 +1316,8 @@ class LiveMirrorSession:
                     "coreference_resolutions": nlp_snap["coreference_resolutions"],
                 },
                 "plan": plan.model_dump(mode="json"),
+                "active_concept": active_concept,
+                "active_visual_id": active_visual_id,
                 "timeline_entry": timeline_entry,
             },
         )
@@ -936,16 +1355,36 @@ class LiveMirrorSession:
             finally:
                 self._pending_pipeline_meta = None
 
+            if plan is not None and plan.action == ActionType.REMOVE:
+                self._sync_deep_proc_state(None)
+            elif parser in ("atlas", "deterministic") and (plan is None or plan.action != ActionType.NONE):
+                if plan is not None and plan.action == ActionType.CREATE and not self.live_state._is_valid_concept(plan.concept):
+                    pass
+                else:
+                    self._sync_deep_proc_state(raw)
+
         self._refresh_rendered_frame()
         return plan
 
-    def _refresh_rendered_frame(self) -> None:
+    def _refresh_rendered_frame(self, *, force_snap: bool = False) -> None:
         with self._state_lock:
             raw = self._last_raw_frame
+            raw_seq = self._last_raw_seq
+            raw_ts = self._last_raw_timestamp
         with self._perc_lock:
             scene = self._shared_scene
         if raw is not None:
-            self._render_and_publish_frame(raw, scene)
+            self._render_and_publish_frame(
+                raw,
+                scene,
+                raw_seq=raw_seq,
+                capture_timestamp=raw_ts,
+                encode_now=True,
+                force_snap=force_snap,
+            )
+        elif force_snap:
+            with self._render_lock:
+                self._smoother_force_snap = True
 
     def _ui_consumer_loop(self) -> None:
         while not self._stop_event.is_set():
@@ -1114,6 +1553,8 @@ class LiveMirrorSession:
                         "coreference_resolutions": nlp_snap["coreference_resolutions"],
                     },
                     "plan": noop_plan.model_dump(mode="json"),
+                    "active_concept": None,
+                    "active_visual_id": None,
                     "timeline_entry": timeline_entry,
                 },
             )
@@ -1148,29 +1589,74 @@ class LiveMirrorSession:
             active_vid = self.live_state.active_visual_id
 
         if mode_norm == "auto":
-            with self._state_lock:
-                self._anchor_override = None
-                self._vision_state["anchor_mode"] = "auto"
-                self._vision_state["anchor_locked"] = False
-            if self.pipeline is not None:
-                self.pipeline.opportunity_detector.set_placement_mode("FREE_SPACE")
-                self.pipeline.opportunity_detector.reset_placement()
+            if self.pipeline is not None and hasattr(self.pipeline, "opportunity_detector"):
+                with self._pipeline_lock:
+                    self.pipeline.opportunity_detector.set_placement_mode("FREE_SPACE")
+                    self.pipeline.opportunity_detector.reset_placement()
+            reset_spatial = SpatialInfo(
+                anchored=False,
+                anchor_type=AnchorType.NONE,
+                anchor_id=None,
+                position=[0.0, 0.0, 0.0],
+                orientation=[0.0, 0.0, 0.0],
+                scale=1.0,
+            )
+            auto_event = NormalizedVisionEvent(
+                timestamp=time.time(),
+                frame_id=frame_id,
+                left_hand_gesture=FusionGesture.NONE,
+                right_hand_gesture=FusionGesture.NONE,
+                visual_anchor=AnchorInfo(
+                    available=False,
+                    type=None,
+                    bbox=None,
+                    center=None,
+                ),
+            )
+            with self._runtime_lock:
+                self.runtime.engine.process_vision_update(auto_event)
+                if active_vid:
+                    self.runtime.engine.visual_state.update_visual(active_vid, {"spatial": reset_spatial})
+                    with self.live_state._lock:
+                        if self.live_state.plan is not None:
+                            self.live_state.plan = self.live_state.plan.model_copy(
+                                update={"spatial": reset_spatial}
+                            )
+                with self._state_lock:
+                    self._anchor_override = None
+                    self._vision_seq += 1
+                    self._vision_state["seq"] = self._vision_seq
+                    self._vision_state["frame_id"] = frame_id
+                    self._vision_state["anchor_mode"] = "auto"
+                    self._vision_state["anchor_locked"] = False
+                    self._vision_state["visual_opportunity"] = {
+                        "available": False,
+                        "type": None,
+                        "bbox": None,
+                        "center": None,
+                        "region_label": None,
+                    }
+                    self._last_vision_state_sig = None
+                    self._last_vision_signature = None
+                    self._last_vision_emit = 0.0
+                    vision_payload = json.loads(json.dumps(self._vision_state))
             with self._perc_lock:
                 if self._shared_scene is not None:
                     self._shared_scene = dataclasses.replace(self._shared_scene, visual_opportunity=None)
-            with self._state_lock:
-                vision_payload = dict(self._vision_state)
             self._broadcast("vision", vision_payload)
-            self._refresh_rendered_frame()
+            self._refresh_rendered_frame(force_snap=True)
             return self.get_state_snapshot()
 
         if mode_norm == "hand":
             with self._state_lock:
                 self._anchor_override = None
+                self._vision_seq += 1
+                self._vision_state["seq"] = self._vision_seq
                 self._vision_state["anchor_mode"] = "hand"
                 self._vision_state["anchor_locked"] = False
-            if self.pipeline is not None:
-                self.pipeline.opportunity_detector.set_placement_mode("ON_HAND")
+            if self.pipeline is not None and hasattr(self.pipeline, "opportunity_detector"):
+                with self._pipeline_lock:
+                    self.pipeline.opportunity_detector.set_placement_mode("ON_HAND")
 
             hand_opp = VisualOpportunity(
                 state=VisualOpportunityState.AVAILABLE,
@@ -1227,7 +1713,7 @@ class LiveMirrorSession:
             with self._perc_lock:
                 self._shared_scene = updated_scene
             self._update_vision_snapshot_from_scene(updated_scene, force_emit=True)
-            self._refresh_rendered_frame()
+            self._refresh_rendered_frame(force_snap=True)
             return self.get_state_snapshot()
 
         if mode_norm == "pointing":
@@ -1294,7 +1780,7 @@ class LiveMirrorSession:
         with self._perc_lock:
             self._shared_scene = updated_scene
         self._update_vision_snapshot_from_scene(updated_scene, force_emit=True)
-        self._refresh_rendered_frame()
+        self._refresh_rendered_frame(force_snap=True)
         return self.get_state_snapshot()
 
     def clear_visual(self) -> Dict[str, Any]:
@@ -1310,8 +1796,10 @@ class LiveMirrorSession:
             ctx.current_topic = ""
             ctx.recent_entities.clear()
             ctx.coreference_map.clear()
+            self.runtime.engine.synchronizer.nlp_buffer.clear()
 
             self._sync_fast_proc_active(None, None)
+            self._sync_deep_proc_state(None)
 
             clear_plan = VisualPlan(
                 event_id=str(uuid.uuid4()),
@@ -1355,6 +1843,8 @@ class LiveMirrorSession:
                     "coreference_resolutions": nlp_snap["coreference_resolutions"],
                 },
                 "plan": clear_plan.model_dump(mode="json"),
+                "active_concept": None,
+                "active_visual_id": None,
                 "timeline_entry": timeline_entry,
             },
         )
@@ -1362,21 +1852,50 @@ class LiveMirrorSession:
         return self.get_state_snapshot()
 
     def reset_visual(self) -> Dict[str, Any]:
-        if self.pipeline is not None:
-            self.pipeline.opportunity_detector.set_placement_mode("FREE_SPACE")
-            self.pipeline.opportunity_detector.reset_placement()
+        if self.pipeline is not None and hasattr(self.pipeline, "opportunity_detector"):
+            with self._pipeline_lock:
+                self.pipeline.opportunity_detector.set_placement_mode("FREE_SPACE")
+                self.pipeline.opportunity_detector.reset_placement()
 
         with self._state_lock:
+            frame_id = self._last_frame_id
             self._anchor_override = None
+            self._vision_seq += 1
+            self._vision_state["seq"] = self._vision_seq
+            self._vision_state["frame_id"] = frame_id
             self._vision_state["anchor_mode"] = "auto"
             self._vision_state["anchor_locked"] = False
-            vision_payload = dict(self._vision_state)
+            self._vision_state["visual_opportunity"] = {
+                "available": False,
+                "type": None,
+                "bbox": None,
+                "center": None,
+                "region_label": None,
+            }
+            self._last_vision_state_sig = None
+            self._last_vision_signature = None
+            self._last_vision_emit = 0.0
+            vision_payload = json.loads(json.dumps(self._vision_state))
 
         with self._perc_lock:
             if self._shared_scene is not None:
                 self._shared_scene = dataclasses.replace(self._shared_scene, visual_opportunity=None)
 
         with self._runtime_lock:
+            self.runtime.engine.process_vision_update(
+                NormalizedVisionEvent(
+                    timestamp=time.time(),
+                    frame_id=frame_id,
+                    left_hand_gesture=FusionGesture.NONE,
+                    right_hand_gesture=FusionGesture.NONE,
+                    visual_anchor=AnchorInfo(
+                        available=False,
+                        type=None,
+                        bbox=None,
+                        center=None,
+                    ),
+                )
+            )
             with self.live_state._lock:
                 visual_id = self.live_state.active_visual_id
             if visual_id:
@@ -1406,7 +1925,7 @@ class LiveMirrorSession:
                         )
 
         self._broadcast("vision", vision_payload)
-        self._refresh_rendered_frame()
+        self._refresh_rendered_frame(force_snap=True)
         return self.get_state_snapshot()
 
     def set_camera_enabled(self, enabled: bool) -> Dict[str, Any]:
@@ -1419,6 +1938,13 @@ class LiveMirrorSession:
                     needs_open = self.reader is None and (self._camera_factory is not None or self.auto_start_hardware)
                 if needs_open:
                     self._open_camera_and_reader()
+                    if self._render_thread is None or not self._render_thread.is_alive():
+                        self._render_thread = threading.Thread(
+                            target=self._render_thread_loop,
+                            daemon=True,
+                            name="mirror-render",
+                        )
+                        self._render_thread.start()
                     if self._video_thread is None or not self._video_thread.is_alive():
                         self._video_thread = threading.Thread(
                             target=self._video_loop,
@@ -1429,6 +1955,9 @@ class LiveMirrorSession:
                 with self._state_lock:
                     self._camera_enabled = True
                     self._hardware_state["camera_active"] = True
+                    self._raw_frame_seq += 1
+                    if self._last_raw_frame is not None:
+                        self._last_raw_seq = self._raw_frame_seq
                     hw_snap = dict(self._hardware_state)
                 self._refresh_rendered_frame()
             else:
@@ -1437,13 +1966,18 @@ class LiveMirrorSession:
                     self._hardware_state["camera_active"] = False
                     reader = self.reader
                     self.reader = None
+                    self._raw_frame_seq += 1
+                    pause_raw_seq = self._raw_frame_seq
                     hw_snap = dict(self._hardware_state)
+                with self._render_cond:
+                    self._pending_render = None
+                    self._render_cond.notify_all()
                 if reader is not None:
                     try:
                         reader.stop()
                     except Exception as exc:
                         logger.debug("Error pausing camera reader: %s", exc)
-                self._render_paused_frame()
+                self._render_paused_frame(pause_raw_seq=pause_raw_seq)
 
             self._broadcast("hardware", hw_snap)
             return self.get_state_snapshot()
@@ -1486,13 +2020,32 @@ class LiveMirrorSession:
     # Readers / Snapshots
     # ------------------------------------------------------------------
 
+    def _ensure_latest_jpeg_locked(self) -> None:
+        """Lazily encode _latest_rendered_bgr when 0 MJPEG clients skipped encoding.
+
+        Must be called with self._render_lock held.
+        """
+        if self._latest_rendered_bgr is not None and self._latest_jpeg_seq != self._latest_rendered_seq:
+            ok, buf = cv2.imencode(".jpg", self._latest_rendered_bgr, [cv2.IMWRITE_JPEG_QUALITY, 80])
+            if ok:
+                jpg_bytes = buf.tobytes()
+                with self._frame_cond:
+                    self._latest_jpeg = jpg_bytes
+                    self._latest_jpeg_seq = self._latest_rendered_seq
+                    self._frame_seq += 1
+                    self._frame_cond.notify_all()
+
     def get_latest_jpeg(self) -> Optional[bytes]:
-        with self._frame_cond:
-            return self._latest_jpeg
+        with self._render_lock:
+            self._ensure_latest_jpeg_locked()
+            with self._frame_cond:
+                return self._latest_jpeg
 
     def get_latest_frame_with_seq(self) -> Tuple[int, Optional[bytes]]:
-        with self._frame_cond:
-            return self._frame_seq, self._latest_jpeg
+        with self._render_lock:
+            self._ensure_latest_jpeg_locked()
+            with self._frame_cond:
+                return self._frame_seq, self._latest_jpeg
 
     def wait_for_frame(self, last_seq: int, timeout: float = 1.0) -> Tuple[int, Optional[bytes]]:
         with self._frame_cond:

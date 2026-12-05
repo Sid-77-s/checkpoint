@@ -1,3 +1,4 @@
+import copy
 import time
 import json
 import threading
@@ -26,7 +27,9 @@ class QwenExtractor(BaseExtractor):
         self.thread = None
         self.last_metrics = {}
         
-        # Keep track of the current full state
+        # Keep track of the current full state (lock + epoch guard against stale async writes)
+        self._state_lock = threading.RLock()
+        self._state_epoch: int = 0
         self.current_state = {}
         
         # Load schema definition to guide extraction
@@ -750,9 +753,25 @@ CURRENT TEXT TO PROCESS:
             self.thread.join()
         print("Deep NLP Qwen model processor stopped.")
 
+    def set_current_state(self, state_dict: dict | None) -> None:
+        """Thread-safe update of current_state, advancing epoch to invalidate in-flight extractions."""
+        with self._state_lock:
+            self._state_epoch += 1
+            self.current_state = copy.deepcopy(state_dict) if state_dict is not None else {}
+
+    def clear_current_state(self) -> None:
+        """Thread-safe reset of current_state, advancing epoch to invalidate in-flight extractions."""
+        with self._state_lock:
+            self._state_epoch += 1
+            self.current_state = {}
+
     def save_state(self, state_dict: dict = None):
         """Persists the latest NLP state to the runtime_outputs directory."""
-        target_state = state_dict if state_dict is not None else self.current_state
+        if state_dict is not None:
+            target_state = copy.deepcopy(state_dict)
+        else:
+            with self._state_lock:
+                target_state = copy.deepcopy(self.current_state)
         filename = "nlp_state_latest.json"
         rt_dir = (
             RUNTIME_OUTPUTS_DIR
@@ -797,15 +816,24 @@ CURRENT TEXT TO PROCESS:
                 if not text:
                     continue
                 
-                updated_state, latency = self.extract(text, json.dumps(self.current_state), is_partial=False)
-                
+                with self._state_lock:
+                    epoch = self._state_epoch
+                    ctx_snapshot = json.dumps(self.current_state)
+
+                updated_state, latency = self.extract(text, ctx_snapshot, is_partial=False)
+
                 if updated_state:
-                    self.current_state = updated_state
-                    self.save_state()
-                    
+                    with self._state_lock:
+                        if self._state_epoch != epoch:
+                            continue
+                        self.current_state = updated_state
+                        state_to_emit = copy.deepcopy(self.current_state)
+
+                    self.save_state(state_to_emit)
+
                     ui_queue.put({
                         "type": "nlp_update",
-                        "state": self.current_state,
+                        "state": state_to_emit,
                         "latency": latency,
                         "correlation_id": task.get("correlation_id"),
                         "queue_wait_ms": queue_wait_ms,

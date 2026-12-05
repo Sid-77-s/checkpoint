@@ -331,6 +331,19 @@ class LiveState:
                             representation_type=rep_type,
                         )
                         self.gen_engine.request_generation(req)
+                        color_names = {
+                            "red": (0, 0, 220), "blue": (220, 0, 0), "green": (0, 170, 0),
+                            "yellow": (0, 220, 220), "black": (0, 0, 0), "white": (220, 220, 220),
+                            "orange": (0, 140, 255), "purple": (160, 40, 160), "pink": (180, 150, 230),
+                            "brown": (40, 80, 130), "gray": (128, 128, 128), "grey": (128, 128, 128),
+                        }
+                        for prop in (plan.semantic_state.properties if plan.semantic_state else []):
+                            name, _, value = prop.partition(":")
+                            if name.casefold() == "color" and value.casefold() in color_names:
+                                self.gen_engine.update_representation(
+                                    plan.visual_id, {"color": color_names[value.casefold()]}
+                                )
+                                break
 
             elif plan.action == ActionType.MOVE:
                 # Spatial placement comes from the fused vision/spatial plan. Reuse its model.

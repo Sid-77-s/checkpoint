@@ -130,6 +130,7 @@ class VisualPlanner:
         elif any(term in text_lower for term in (
             "animate", "rotate", "orbit", "bounce", "fall", "hover", "pulse", "swing",
             "shake", "spin", "flip", "make it run", "running", "stand",
+            "speed up", "faster", "slow down", "slower",
             "pause the animation", "resume the animation", "stop the animation",
             "pause animation", "resume animation", "stop animation",
             "pause animating", "resume animating", "stop animating",
@@ -193,7 +194,9 @@ class VisualPlanner:
                                   ("stop the animation", "stop"), ("pause animation", "pause"),
                                   ("resume animation", "resume"), ("stop animation", "stop"),
                                   ("pause animating", "pause"), ("resume animating", "resume"),
-                                  ("stop animating", "stop"), ("rotate", "rotate"), ("orbit", "orbit"),
+                                  ("stop animating", "stop"), ("speed up", "speed_up"),
+                                  ("faster", "speed_up"), ("slow down", "speed_down"),
+                                  ("slower", "speed_down"), ("rotate", "rotate"), ("orbit", "orbit"),
                                   ("bounce", "bounce"), ("fall", "fall"), ("hover", "hover"),
                                   ("pulse", "pulse"), ("swing", "swing"), ("shake", "shake"),
                                   ("spin", "spin"), ("flip", "flip")):

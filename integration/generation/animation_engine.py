@@ -145,6 +145,23 @@ class AnimationConfig:
         return self.animation_type
 
 
+class _TrackStateView:
+    """Lightweight compatibility view for active animation tracks."""
+
+    def __init__(self, track_id: str, config: AnimationConfig, started_at: float, paused: bool = False) -> None:
+        self.track_id = track_id
+        self.config = config
+        self.started_at = started_at
+        self.paused = paused
+
+
+class _VisualAnimationStateView:
+    """Lightweight compatibility view mapping track_id -> _TrackStateView."""
+
+    def __init__(self) -> None:
+        self.tracks: Dict[str, _TrackStateView] = {}
+
+
 class AnimationEngine:
     """Manages active animation tracks and time-varying transforms for Model3D instances."""
 
@@ -154,6 +171,7 @@ class AnimationEngine:
         self._base_poses: Dict[str, Tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
         self._base_anim_fns: Dict[str, Optional[Callable[[Model3D, float], None]]] = {}
         self._active_tracks: Dict[str, Dict[str, Any]] = {}
+        self._states: Dict[str, _VisualAnimationStateView] = {}
         self._diagnostic_sink: Optional[Callable[[Dict[str, Any]], None]] = None
 
     def _emit(self, stage: str, **fields: Any) -> None:
@@ -169,6 +187,7 @@ class AnimationEngine:
         with self._lock:
             existing = self._visuals.get(visual_id)
             self._visuals[visual_id] = model
+            self._states.setdefault(visual_id, _VisualAnimationStateView())
             if existing is not model or visual_id not in self._base_poses:
                 self._base_poses[visual_id] = (
                     model.root.position.copy(),
@@ -185,13 +204,14 @@ class AnimationEngine:
             base_pose = self._base_poses.pop(visual_id, None)
             base_fn = self._base_anim_fns.pop(visual_id, None)
             self._active_tracks.pop(visual_id, None)
-            if model is not None:
-                with model._lock:
-                    if base_pose is not None:
-                        model.root.position[:] = base_pose[0]
-                        model.root.rotation[:] = base_pose[1]
-                        model.root.scale[:] = base_pose[2]
-                    model.animation_fn = base_fn
+            self._states.pop(visual_id, None)
+        if model is not None:
+            with model._lock:
+                if base_pose is not None:
+                    model.root.position[:] = base_pose[0]
+                    model.root.rotation[:] = base_pose[1]
+                    model.root.scale[:] = base_pose[2]
+                model.animation_fn = base_fn
 
     def rebase(self, visual_id: str) -> None:
         """Captures updated root TRS (after MOVE/UPDATE) as the new animation baseline."""
@@ -223,6 +243,8 @@ class AnimationEngine:
                 self.register(visual_id, model_3d)
             model = self._visuals.get(visual_id)
             track_id = f"track_{visual_id}_{int(time.time() * 1000)}"
+            now = time.monotonic()
+            state_view = self._states.setdefault(visual_id, _VisualAnimationStateView())
 
             if config.animation_type in (AnimationType.STOP, AnimationType.NONE):
                 self._restore_base_pose(visual_id)
@@ -231,10 +253,17 @@ class AnimationEngine:
                     "config": config,
                     "request_id": request_id,
                     "state": "stopped",
-                    "start_time": time.monotonic(),
+                    "start_time": now,
+                    "paused_at": None,
+                    "paused_duration": 0.0,
                     "last_t": 0.0,
+                    "last_raw_elapsed": 0.0,
                     "paused_t": 0.0,
+                    "time_bias": 0.0,
+                    "wall_clock": False,
+                    "has_applied": False,
                 }
+                state_view.tracks.clear()
                 if model is not None:
                     self._bind_wrapper(visual_id, model)
                 self._emit("animation_stopped", visual_id=visual_id, track_id=track_id, request_id=request_id)
@@ -245,9 +274,18 @@ class AnimationEngine:
                 "config": config,
                 "request_id": request_id,
                 "state": "running",
-                "start_time": time.monotonic(),
+                "start_time": now,
+                "paused_at": None,
+                "paused_duration": 0.0,
                 "last_t": 0.0,
+                "last_raw_elapsed": 0.0,
                 "paused_t": None,
+                "time_bias": 0.0,
+                "wall_clock": False,
+                "has_applied": False,
+            }
+            state_view.tracks = {
+                track_id: _TrackStateView(track_id=track_id, config=config, started_at=now, paused=False)
             }
             if model is not None:
                 self._bind_wrapper(visual_id, model)
@@ -287,9 +325,24 @@ class AnimationEngine:
         setattr(_anim_wrapper, "_is_animation_engine_wrapper", True)
         model.animation_fn = _anim_wrapper
 
-    def apply(self, visual_id: str, t: float, model_3d: Optional[Model3D] = None) -> bool:
+    def apply(
+        self,
+        visual_id_or_dt: Union[str, int, float],
+        t: Optional[float] = None,
+        model_3d: Optional[Model3D] = None,
+    ) -> bool:
         """Applies the active animation track transform at parameter `t` onto the Model3D."""
         with self._lock:
+            if isinstance(visual_id_or_dt, (int, float)) and not isinstance(visual_id_or_dt, bool) and t is None:
+                dt_val = float(visual_id_or_dt)
+                applied_any = False
+                for vid in list(self._active_tracks.keys()):
+                    if self.apply(vid, dt_val):
+                        applied_any = True
+                return applied_any
+
+            visual_id = str(visual_id_or_dt)
+            eval_input = 0.0 if t is None else float(t)
             track = self._active_tracks.get(visual_id)
             model = model_3d or self._visuals.get(visual_id)
             if model is None:
@@ -314,8 +367,15 @@ class AnimationEngine:
                     track["paused_t"] = float(track.get("last_t", 0.0))
                 eff_t = float(track["paused_t"])
             else:
-                eff_t = float(t)
+                if eval_input >= track["start_time"]:
+                    track["wall_clock"] = True
+                    raw_elapsed = max(0.0, eval_input - track["start_time"] - float(track.get("paused_duration", 0.0)))
+                else:
+                    raw_elapsed = eval_input
+                eff_t = max(0.0, raw_elapsed + float(track.get("time_bias", 0.0)))
+                track["last_raw_elapsed"] = raw_elapsed
                 track["last_t"] = eff_t
+                track["has_applied"] = True
 
             if cfg.duration > 0.0 and not cfg.loop:
                 eff_t = min(eff_t, cfg.duration)
@@ -380,26 +440,56 @@ class AnimationEngine:
     def pause(self, visual_id: str, track_id: Optional[str] = None) -> bool:
         with self._lock:
             track = self._active_tracks.get(visual_id)
-            if track is not None:
-                track["state"] = "paused"
-                track["paused_t"] = float(track.get("last_t", 0.0))
-                self._emit("animation_paused", visual_id=visual_id, track_id=track.get("track_id"))
+            if track is None or (track_id is not None and track.get("track_id") != track_id):
+                return False
+            if track.get("state") == "stopped" or track["config"].animation_type in (AnimationType.STOP, AnimationType.NONE):
+                return False
+            if track.get("state") == "paused":
                 return True
-            return False
+            now = time.monotonic()
+            track["state"] = "paused"
+            track["paused_at"] = now
+            if track.get("wall_clock"):
+                raw_elapsed = max(0.0, now - track["start_time"] - float(track.get("paused_duration", 0.0)))
+                track["paused_t"] = max(0.0, raw_elapsed + float(track.get("time_bias", 0.0)))
+            else:
+                track["paused_t"] = float(track.get("last_t", 0.0))
+            state_view = self._states.get(visual_id)
+            if state_view is not None and track["track_id"] in state_view.tracks:
+                state_view.tracks[track["track_id"]].paused = True
+            self._emit("animation_paused", visual_id=visual_id, track_id=track.get("track_id"))
+            return True
 
     def resume(self, visual_id: str, track_id: Optional[str] = None) -> bool:
         with self._lock:
             track = self._active_tracks.get(visual_id)
-            if track is not None:
-                track["state"] = "running"
-                track["paused_t"] = None
-                self._emit("animation_resumed", visual_id=visual_id, track_id=track.get("track_id"))
+            if track is None or (track_id is not None and track.get("track_id") != track_id):
+                return False
+            if track.get("state") == "stopped" or track["config"].animation_type in (AnimationType.STOP, AnimationType.NONE):
+                return False
+            if track.get("state") != "paused":
                 return True
-            return False
+            now = time.monotonic()
+            if track.get("paused_at") is not None:
+                track["paused_duration"] = float(track.get("paused_duration", 0.0)) + max(0.0, now - track["paused_at"])
+                track["paused_at"] = None
+            track["state"] = "running"
+            track["paused_t"] = None
+            state_view = self._states.get(visual_id)
+            if state_view is not None and track["track_id"] in state_view.tracks:
+                state_view.tracks[track["track_id"]].paused = False
+            self._emit("animation_resumed", visual_id=visual_id, track_id=track.get("track_id"))
+            return True
 
     def stop(self, visual_id: str, track_id: Optional[str] = None) -> bool:
         with self._lock:
+            existing = self._active_tracks.get(visual_id)
+            if existing is None or (track_id is not None and existing.get("track_id") != track_id):
+                return False
             track = self._active_tracks.pop(visual_id, None)
+            state_view = self._states.get(visual_id)
+            if state_view is not None:
+                state_view.tracks.clear()
             self._restore_base_pose(visual_id)
             model = self._visuals.get(visual_id)
             if model is not None:
@@ -409,6 +499,73 @@ class AnimationEngine:
                 self._emit("animation_stopped", visual_id=visual_id, track_id=track.get("track_id"))
                 return True
             return False
+
+    def adjust_speed(self, visual_id: str, factor: float) -> bool:
+        with self._lock:
+            if (
+                not isinstance(factor, (int, float))
+                or isinstance(factor, bool)
+                or not math.isfinite(factor)
+                or float(factor) <= 0.0
+            ):
+                return False
+            track = self._active_tracks.get(visual_id)
+            if track is None:
+                return False
+            cfg: AnimationConfig = track["config"]
+            state = track.get("state", "running")
+            if state == "stopped" or cfg.animation_type in (AnimationType.STOP, AnimationType.NONE):
+                return False
+
+            old_spd = max(0.05, abs(cfg.speed))
+            new_spd = max(0.05, min(20.0, float(cfg.speed) * float(factor)))
+            if track.get("has_applied"):
+                if state == "paused":
+                    old_eff = float(track["paused_t"] if track.get("paused_t") is not None else track.get("last_t", 0.0))
+                    new_eff = old_eff * (old_spd / abs(new_spd))
+                    track["paused_t"] = new_eff
+                    if track.get("wall_clock") and track.get("paused_at") is not None:
+                        raw_elapsed = max(0.0, track["paused_at"] - track["start_time"] - float(track.get("paused_duration", 0.0)))
+                    else:
+                        raw_elapsed = float(track.get("last_raw_elapsed", 0.0))
+                    track["time_bias"] = new_eff - raw_elapsed
+                else:
+                    if track.get("wall_clock"):
+                        raw_elapsed = max(0.0, time.monotonic() - track["start_time"] - float(track.get("paused_duration", 0.0)))
+                    else:
+                        raw_elapsed = float(track.get("last_raw_elapsed", 0.0))
+                    old_eff = max(0.0, raw_elapsed + float(track.get("time_bias", 0.0)))
+                    new_eff = old_eff * (old_spd / abs(new_spd))
+                    track["time_bias"] = new_eff - raw_elapsed
+
+            cfg.speed = new_spd
+            self._emit(
+                "animation_speed_adjusted",
+                visual_id=visual_id,
+                track_id=track.get("track_id"),
+                speed=cfg.speed,
+                request_id=track.get("request_id"),
+            )
+            return True
+
+    def status(self, visual_id: str) -> Dict[str, Any]:
+        with self._lock:
+            registered = visual_id in self._visuals
+            track = self._active_tracks.get(visual_id)
+            tracks = []
+            if track is not None:
+                cfg: AnimationConfig = track["config"]
+                state = track.get("state", "running")
+                if state != "stopped" and cfg.animation_type not in (AnimationType.STOP, AnimationType.NONE):
+                    tracks.append(
+                        {
+                            "track_id": track["track_id"],
+                            "type": cfg.animation_type.value,
+                            "paused": state == "paused",
+                            "finished": False,
+                        }
+                    )
+            return {"registered": registered, "tracks": tracks}
 
     def compatible(self, visual_id: str, config: AnimationConfig) -> bool:
         return True
@@ -424,3 +581,4 @@ class AnimationEngine:
             self._base_poses.clear()
             self._base_anim_fns.clear()
             self._active_tracks.clear()
+            self._states.clear()

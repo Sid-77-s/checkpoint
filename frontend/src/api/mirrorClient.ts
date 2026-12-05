@@ -27,6 +27,7 @@ export class MirrorClient {
   private readonly maxReconnectDelayMs = 3000;
   private disposed = false;
   private connected = false;
+  private needsResyncOnOpen = false;
   private latestState: BackendStateSnapshot | null = null;
 
   constructor(callbacks: MirrorClientCallbacks = {}) {
@@ -43,23 +44,15 @@ export class MirrorClient {
 
   connect(): void {
     this.disposed = false;
+    this.needsResyncOnOpen = false;
     this.clearReconnectTimer();
     this.openEventSource();
-    void this.fetchState()
-      .then((snapshot) => {
-        if (!this.disposed) {
-          this.applySnapshot(snapshot);
-        }
-      })
-      .catch((err) => {
-        if (!this.disposed) {
-          this.callbacks.onError?.(err instanceof Error ? err : new Error(String(err)));
-        }
-      });
+    this.resyncState();
   }
 
   disconnect(): void {
     this.disposed = true;
+    this.needsResyncOnOpen = false;
     this.clearReconnectTimer();
     if (this.eventSource) {
       this.eventSource.close();
@@ -158,7 +151,11 @@ export class MirrorClient {
     }
 
     if (data.state) {
-      this.applySnapshot(data.state);
+      const nextSnapshot =
+        this.latestState && this.isStaleVision(data.state.vision, this.latestState.vision)
+          ? { ...data.state, vision: this.latestState.vision }
+          : data.state;
+      this.applySnapshot(nextSnapshot);
     }
     return data;
   }
@@ -177,6 +174,10 @@ export class MirrorClient {
       if (this.disposed) return;
       this.reconnectDelayMs = 500;
       this.setConnected(true);
+      if (this.needsResyncOnOpen) {
+        this.needsResyncOnOpen = false;
+        this.resyncState();
+      }
     };
 
     es.addEventListener('snapshot', (ev) => {
@@ -184,6 +185,7 @@ export class MirrorClient {
       const parsed = this.parseEventData<BackendStateSnapshot>(ev as MessageEvent<string>);
       if (parsed) {
         this.reconnectDelayMs = 500;
+        this.needsResyncOnOpen = false;
         this.setConnected(true);
         this.applySnapshot(parsed);
       }
@@ -213,17 +215,21 @@ export class MirrorClient {
             : this.latestState.timeline;
 
           const activeConcept =
-            parsed.plan.action === 'REMOVE'
-              ? null
-              : parsed.plan.action === 'NONE'
-                ? this.latestState.active_concept
-                : (parsed.plan.concept ?? this.latestState.active_concept);
+            parsed.active_concept !== undefined
+              ? parsed.active_concept
+              : parsed.plan.action === 'REMOVE'
+                ? null
+                : parsed.plan.action === 'NONE'
+                  ? this.latestState.active_concept
+                  : (parsed.plan.concept ?? this.latestState.active_concept);
           const activeVisualId =
-            parsed.plan.action === 'REMOVE'
-              ? null
-              : parsed.plan.action === 'NONE'
-                ? this.latestState.active_visual_id
-                : (parsed.plan.visual_id ?? this.latestState.active_visual_id);
+            parsed.active_visual_id !== undefined
+              ? parsed.active_visual_id
+              : parsed.plan.action === 'REMOVE'
+                ? null
+                : parsed.plan.action === 'NONE'
+                  ? this.latestState.active_visual_id
+                  : (parsed.plan.visual_id ?? this.latestState.active_visual_id);
 
           this.latestState = {
             ...this.latestState,
@@ -242,6 +248,9 @@ export class MirrorClient {
       if (this.disposed) return;
       const parsed = this.parseEventData<BackendVisionState>(ev as MessageEvent<string>);
       if (parsed) {
+        if (this.isStaleVision(parsed, this.latestState?.vision)) {
+          return;
+        }
         if (this.latestState) {
           this.latestState = { ...this.latestState, vision: parsed };
         }
@@ -268,6 +277,7 @@ export class MirrorClient {
 
     es.onerror = () => {
       if (this.disposed) return;
+      this.needsResyncOnOpen = true;
       this.setConnected(false);
       // If EventSource closed permanently (e.g. server unreachable / 5xx), reopen with backoff
       if (es.readyState === EventSource.CLOSED) {
@@ -275,6 +285,20 @@ export class MirrorClient {
         this.scheduleReconnect();
       }
     };
+  }
+
+  private resyncState(): void {
+    void this.fetchState()
+      .then((snapshot) => {
+        if (!this.disposed) {
+          this.applySnapshot(snapshot);
+        }
+      })
+      .catch((err) => {
+        if (!this.disposed) {
+          this.callbacks.onError?.(err instanceof Error ? err : new Error(String(err)));
+        }
+      });
   }
 
   private scheduleReconnect(): void {
@@ -301,6 +325,19 @@ export class MirrorClient {
       this.connected = next;
       this.callbacks.onConnectionChange?.(next);
     }
+  }
+
+  private isStaleVision(
+    incoming: BackendVisionState,
+    current: BackendVisionState | undefined
+  ): boolean {
+    if (!current) {
+      return false;
+    }
+    if (typeof incoming.seq === 'number' && typeof current.seq === 'number') {
+      return incoming.seq < current.seq;
+    }
+    return incoming.frame_id < current.frame_id;
   }
 
   private applySnapshot(snapshot: BackendStateSnapshot): void {

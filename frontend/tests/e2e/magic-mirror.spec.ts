@@ -196,12 +196,12 @@ test.describe('Magic Mirror Integrated E2E & Compliance Verification', () => {
     await expect(page.getByTestId('opportunity-badge')).toContainText(/saturn/i, { timeout: 10_000 });
     await expect(page.locator('[data-role="timeline-list"]')).toContainText(/saturn/i, { timeout: 10_000 });
 
-    // 5. Spatial Anchors (On Hand, On Desk, Pointing Target, Point & Place click, Auto)
-    for (const [testId, mode] of [
-      ['anchor-hand', 'hand'],
-      ['anchor-desk', 'desk'],
-      ['anchor-pointing', 'pointing'],
-      ['anchor-auto', 'auto'],
+    // 5. Spatial Anchors (On Hand, On Desk, Pointing Target, Point & Place click, Auto) & live hud-anchor sync
+    for (const [testId, mode, expectedHudAnchor] of [
+      ['anchor-hand', 'hand', 'hand'],
+      ['anchor-desk', 'desk', 'world'],
+      ['anchor-pointing', 'pointing', 'pointing'],
+      ['anchor-auto', 'auto', 'world'],
     ] as const) {
       const anchorWait = page.waitForResponse(
         (res) => res.url().includes('/api/mirror/anchor') && res.request().method() === 'POST'
@@ -212,6 +212,7 @@ test.describe('Magic Mirror Integrated E2E & Compliance Verification', () => {
       const body = anchorResp.request().postDataJSON() as { mode?: string };
       expect(body.mode).toBe(mode);
       await expect(page.getByTestId(testId)).toHaveClass(/is-active/);
+      await expect(page.getByTestId('hud-anchor')).toHaveText(expectedHudAnchor, { timeout: 5_000 });
     }
 
     // Point & Place button + click directly on MJPEG stage
@@ -274,6 +275,28 @@ test.describe('Magic Mirror Integrated E2E & Compliance Verification', () => {
     await page.getByTestId('mirror-clear-3d').click();
     expect((await clearWait).status()).toBe(200);
     await expect(page.getByTestId('opportunity-badge')).toHaveClass(/is-hidden/);
+    await expect(page.getByTestId('hud-anchor')).toHaveText('none', { timeout: 5_000 });
+
+    // 8b. Rejected-concept guard: LiveState._is_valid_concept() rejects "unknown"
+    const rejectedRes = await page.request.post('/api/test/whisper', {
+      data: { text: 'Show me unknown' },
+    });
+    expect(rejectedRes.status()).toBe(200);
+    await expect(page.getByTestId('hud-transcript')).toContainText(/Show me unknown/i, { timeout: 10_000 });
+    await expect(page.getByTestId('hud-action')).toHaveText(/CREATE/i, { timeout: 10_000 });
+    await expect(page.getByTestId('hud-concept')).toHaveText('—');
+    await expect(page.getByTestId('opportunity-badge')).toHaveClass(/is-hidden/);
+
+    // 8c. Tab-switch MirrorFeed stream recovery (Atlas -> Mirror Studio)
+    await page.getByTestId('tab-atlas').click();
+    await expect(page.getByTestId('atlas-search')).toBeVisible();
+    await page.getByTestId('tab-mirror').click();
+    await expect(page.getByTestId('mirror-stage')).toBeVisible();
+    await expect
+      .poll(async () => streamImg.evaluate((el: HTMLImageElement) => el.complete && el.naturalWidth > 0), {
+        timeout: 15_000,
+      })
+      .toBe(true);
 
     const micOffWait = page.waitForResponse((res) => res.url().includes('/api/mirror/mic'));
     await page.getByTestId('voice-sim-btn').click();

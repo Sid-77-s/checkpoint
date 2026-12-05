@@ -1,5 +1,6 @@
 import type { MirrorAnchorMode, MirrorFeedStatus } from '../mirror/mirrorFeed.js';
 import type {
+  AnchorType,
   BackendHardwareState,
   BackendNlpState,
   BackendPipelineEvent,
@@ -71,6 +72,10 @@ export class HudPanel {
   private snapshotsGridEl!: HTMLElement;
   private snapshotsEmptyEl!: HTMLElement;
   private activeMobileTab: HudSubTab = 'hud';
+  private hasActiveVisual = false;
+  private currentActiveConcept: string | null = null;
+  private currentActiveVisualId: string | null = null;
+  private lastVisionState: BackendVisionState | null = null;
 
   constructor(callbacks: HudPanelCallbacks) {
     this.callbacks = callbacks;
@@ -338,6 +343,7 @@ export class HudPanel {
   }
 
   updateVisionFromBackend(vision: BackendVisionState, hardware?: BackendHardwareState): void {
+    this.lastVisionState = vision;
     for (const [mode, btn] of this.anchorBtns.entries()) {
       const active = vision.anchor_mode === mode;
       btn.classList.toggle('is-active', active);
@@ -345,6 +351,7 @@ export class HudPanel {
     }
     this.leftGestureEl.textContent = `L Hand: ${vision.left_hand_gesture || 'none'}`;
     this.rightGestureEl.textContent = `R Hand: ${vision.right_hand_gesture || 'none'}`;
+    this.anchorEl.textContent = this.resolveAnchorLabelFromVision(vision);
 
     if (hardware) {
       this.webcamBadgeEl.textContent = hardware.camera_label;
@@ -355,11 +362,14 @@ export class HudPanel {
 
   updateFromBackendSnapshot(snapshot: BackendStateSnapshot): void {
     this.updateTranscript(snapshot.transcript);
+    this.currentActiveConcept = snapshot.active_concept?.trim() || null;
+    this.currentActiveVisualId = snapshot.active_visual_id?.trim() || null;
+    this.hasActiveVisual = this.currentActiveConcept !== null;
     this.applyNlpAndPlan(
       snapshot.nlp,
       snapshot.plan,
-      snapshot.active_concept,
-      snapshot.active_visual_id
+      this.currentActiveConcept,
+      this.currentActiveVisualId
     );
     this.updateVisionFromBackend(snapshot.vision, snapshot.hardware);
     this.renderTimeline(snapshot.timeline ?? []);
@@ -372,23 +382,62 @@ export class HudPanel {
       this.transcriptBadgeEl.classList.remove('is-partial');
     }
 
+    if (evt.active_concept !== undefined) {
+      this.currentActiveConcept = evt.active_concept?.trim() || null;
+    } else if (evt.plan.action === 'REMOVE') {
+      this.currentActiveConcept = null;
+    } else if (evt.plan.action !== 'NONE') {
+      this.currentActiveConcept = evt.plan.concept?.trim() || this.currentActiveConcept;
+    }
+
+    if (evt.active_visual_id !== undefined) {
+      this.currentActiveVisualId = evt.active_visual_id?.trim() || null;
+    } else if (evt.plan.action === 'REMOVE') {
+      this.currentActiveVisualId = null;
+    } else if (evt.plan.action !== 'NONE') {
+      this.currentActiveVisualId = evt.plan.visual_id?.trim() || this.currentActiveVisualId;
+    }
+
+    this.hasActiveVisual = this.currentActiveConcept !== null;
+
     this.applyNlpAndPlan(
       evt.nlp,
       evt.plan,
-      evt.plan.action === 'REMOVE' ? null : (evt.plan.concept ?? null),
-      evt.plan.action === 'REMOVE' ? null : (evt.plan.visual_id ?? null)
+      this.currentActiveConcept,
+      this.currentActiveVisualId
     );
+
+    const fallbackConcept =
+      evt.active_concept !== undefined && evt.plan.action !== 'REMOVE'
+        ? (evt.active_concept?.trim() || null)
+        : (evt.plan.concept ?? null);
 
     const entry: BackendTimelineEntry = evt.timeline_entry ?? {
       id: evt.plan.event_id,
       timestamp: evt.plan.timestamp,
       action: evt.plan.action,
       intent: evt.nlp.intent || 'casual',
-      concept: evt.plan.concept ?? null,
+      concept: fallbackConcept,
       utterance: evt.utterance,
       source: evt.parser,
     };
     this.prependTimelineEntry(entry);
+  }
+
+  private resolveAnchorLabelFromVision(vision: BackendVisionState): AnchorType {
+    if (!this.hasActiveVisual && vision.anchor_mode === 'auto') {
+      return 'none';
+    }
+    if (vision.anchor_mode === 'hand') return 'hand';
+    if (vision.anchor_mode === 'pointing') return 'pointing';
+    if (vision.anchor_mode === 'desk') return 'world';
+    const opp = vision.visual_opportunity;
+    if (opp?.available) {
+      if (opp.type === 'on_hand') return 'hand';
+      if (opp.type === 'pointing_target') return 'pointing';
+      return 'world';
+    }
+    return 'none';
   }
 
   private applyNlpAndPlan(
@@ -414,9 +463,23 @@ export class HudPanel {
     if (plan) {
       this.actionEl.textContent = plan.action;
       this.actionEl.dataset.action = plan.action;
-      this.conceptEl.textContent = plan.concept ?? activeConcept ?? '—';
-      this.visualIdEl.textContent = plan.visual_id ?? activeVisualId ?? '—';
-      this.anchorEl.textContent = plan.spatial?.anchor_type ?? 'none';
+      this.conceptEl.textContent = activeConcept ?? '—';
+      this.visualIdEl.textContent = activeVisualId ?? '—';
+      if (activeConcept !== null) {
+        if (this.lastVisionState?.anchor_locked) {
+          this.anchorEl.textContent = this.resolveAnchorLabelFromVision(this.lastVisionState);
+        } else if (plan.spatial?.anchor_type && plan.spatial.anchor_type !== 'none') {
+          this.anchorEl.textContent = plan.spatial.anchor_type;
+        } else {
+          this.anchorEl.textContent = this.lastVisionState
+            ? this.resolveAnchorLabelFromVision(this.lastVisionState)
+            : (plan.spatial?.anchor_type ?? 'none');
+        }
+      } else {
+        this.anchorEl.textContent = this.lastVisionState
+          ? this.resolveAnchorLabelFromVision(this.lastVisionState)
+          : 'none';
+      }
       this.reasonEl.textContent = plan.reason || 'Ready for Whisper voice or Atlas summon.';
 
       const conf = plan.confidence;

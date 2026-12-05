@@ -90,7 +90,9 @@ function bootstrap(): void {
       hudPanel?.updateTranscript(event);
     },
     onPipeline: (event) => {
-      if (event.plan.action === 'REMOVE') {
+      if (event.active_concept !== undefined) {
+        activeConcept = event.active_concept?.trim() || null;
+      } else if (event.plan.action === 'REMOVE') {
         activeConcept = null;
       } else if (event.plan.action !== 'NONE') {
         activeConcept = event.plan.concept ?? activeConcept;
@@ -174,6 +176,7 @@ function bootstrap(): void {
       if (view === 'mirror') {
         requestAnimationFrame(() => {
           mirrorFeed?.resize();
+          mirrorFeed?.ensureStreaming();
         });
       }
     },
@@ -255,6 +258,7 @@ function bootstrap(): void {
       atlasView?.setVisible(false);
       requestAnimationFrame(() => {
         mirrorFeed?.resize();
+        mirrorFeed?.ensureStreaming();
         void mirrorClient.summonConcept(entry.name, entry.uid).catch(() => {
           updateStageStatusPill();
         });

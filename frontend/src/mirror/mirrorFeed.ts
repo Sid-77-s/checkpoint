@@ -34,6 +34,7 @@ export class MirrorFeed {
   private pausedOverlayEl: HTMLDivElement;
 
   private webcamActive = false;
+  private hasSeenHardware = false;
   private statusLabel = 'Connecting to Mirror…';
   private anchorMode: MirrorAnchorMode = 'auto';
   private pointingSpot: [number, number] = [0.68, 0.44];
@@ -167,6 +168,8 @@ export class MirrorFeed {
 
     if (hardware) {
       const wasActive = this.webcamActive;
+      const isInitialHardware = !this.hasSeenHardware;
+      this.hasSeenHardware = true;
       const nextActive = Boolean(hardware.camera_active);
       const nextLabel = hardware.camera_label || (nextActive ? 'Live Camera' : 'Camera Paused');
       if (wasActive !== nextActive || this.statusLabel !== nextLabel) {
@@ -175,13 +178,22 @@ export class MirrorFeed {
         changed = true;
       }
       this.pausedOverlayEl.classList.toggle('is-hidden', nextActive);
-      if (!wasActive && nextActive) {
+      if (!wasActive && nextActive && !isInitialHardware) {
         this.reconnectStream();
+      } else if (nextActive) {
+        this.ensureStreaming();
       }
     }
 
     if (changed) {
       this.emitStatus();
+    }
+  }
+
+  ensureStreaming(): void {
+    if (this.disposed || !this.webcamActive) return;
+    if (this.img.naturalWidth === 0) {
+      this.reconnectStream();
     }
   }
 

@@ -440,6 +440,7 @@ class InstantRepresentationEngine:
                 if "color" in updates and updates["color"] is not None:
                     for mesh in model.get_meshes():
                         mesh.material.diffuse_color = updates["color"]
+                        mesh.colors = None
 
             self.animation_engine.rebase(visual_id)
             return model
@@ -460,6 +461,9 @@ class InstantRepresentationEngine:
 
     def stop_animation(self, visual_id: str, track_id: Optional[str] = None) -> bool:
         return self.animation_engine.stop(visual_id, track_id)
+
+    def adjust_animation_speed(self, visual_id: str, factor: float) -> bool:
+        return self.animation_engine.adjust_speed(visual_id, factor)
 
     def set_animation_diagnostic_sink(self, sink) -> None:
         self.animation_engine.set_diagnostic_sink(sink)

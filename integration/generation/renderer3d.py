@@ -471,10 +471,10 @@ class SoftwareRenderer3D:
         sax = max(4, (obj_right - obj_left) // 3)
         say = max(2, vh // 32)
 
-        sy1 = max(0, scy - say * 2)
-        sy2 = min(h, scy + say * 2 + 1)
-        sx1 = max(0, scx - sax * 2)
-        sx2 = min(w, scx + sax * 2 + 1)
+        sy1 = max(vy1, scy - say * 2)
+        sy2 = min(vy2, scy + say * 2 + 1)
+        sx1 = max(vx1, scx - sax * 2)
+        sx2 = min(vx2, scx + sax * 2 + 1)
         if sy2 > sy1 and sx2 > sx1:
             scale_map = cv2.resize(_SHADOW_LUT_64, (sx2 - sx1, sy2 - sy1), interpolation=cv2.INTER_LINEAR)
             patch = canvas[sy1:sy2, sx1:sx2]

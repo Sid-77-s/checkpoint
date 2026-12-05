@@ -6,20 +6,40 @@ Write-Host "============================================================" -Foreg
 Write-Host "  Magic Mirror - Full-Stack Multimodal Visualization" -ForegroundColor Cyan
 Write-Host "============================================================" -ForegroundColor Cyan
 
+$pythonExe = Join-Path $PSScriptRoot ".venv\Scripts\python.exe"
+if (-not (Test-Path -LiteralPath $pythonExe)) {
+    Write-Host "Error: Virtual environment Python not found at '$pythonExe'." -ForegroundColor Red
+    Write-Host "Create the .venv virtual environment and install dependencies before running this launcher." -ForegroundColor Yellow
+    exit 1
+}
+
 $distIndex = Join-Path $PSScriptRoot "frontend\dist\index.html"
-$needsBuild = -not (Test-Path $distIndex)
+$needsBuild = -not (Test-Path -LiteralPath $distIndex)
 if (-not $needsBuild) {
-    $distTime = (Get-Item $distIndex).LastWriteTimeUtc
-    $srcDir = Join-Path $PSScriptRoot "frontend\src"
-    if (Test-Path $srcDir) {
-        $newerSrc = Get-ChildItem -Path $srcDir -Recurse -File | Where-Object { $_.LastWriteTimeUtc -gt $distTime } | Select-Object -First 1
-        if ($newerSrc) {
+    $distTime = (Get-Item -LiteralPath $distIndex).LastWriteTimeUtc
+    $watchFiles = @(
+        "frontend\index.html",
+        "frontend\package.json",
+        "frontend\scripts\sync-assets.mjs",
+        "frontend\tsconfig.json",
+        "frontend\vite.config.ts",
+        "assets\manifest.json"
+    )
+    foreach ($relPath in $watchFiles) {
+        $fullPath = Join-Path $PSScriptRoot $relPath
+        if ((Test-Path -LiteralPath $fullPath) -and ((Get-Item -LiteralPath $fullPath).LastWriteTimeUtc -gt $distTime)) {
             $needsBuild = $true
+            break
         }
     }
-    $rootHtml = Join-Path $PSScriptRoot "frontend\index.html"
-    if ((Test-Path $rootHtml) -and ((Get-Item $rootHtml).LastWriteTimeUtc -gt $distTime)) {
-        $needsBuild = $true
+    if (-not $needsBuild) {
+        $srcDir = Join-Path $PSScriptRoot "frontend\src"
+        if (Test-Path -LiteralPath $srcDir) {
+            $newerSrc = Get-ChildItem -LiteralPath $srcDir -Recurse -File | Where-Object { $_.LastWriteTimeUtc -gt $distTime } | Select-Object -First 1
+            if ($newerSrc) {
+                $needsBuild = $true
+            }
+        }
     }
 }
 
@@ -38,5 +58,5 @@ if ($needsBuild) {
 }
 
 Write-Host "Starting Magic Mirror backend & web UI (http://127.0.0.1:8765)..." -ForegroundColor Yellow
-& "$PSScriptRoot\.venv\Scripts\python.exe" mirror_server.py @args
+& $pythonExe mirror_server.py @args
 exit $LASTEXITCODE

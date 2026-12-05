@@ -301,6 +301,7 @@ export interface BackendVisualOpportunity {
 }
 
 export interface BackendVisionState {
+  seq?: number;
   frame_id: number;
   left_hand_gesture: Gesture | string;
   right_hand_gesture: Gesture | string;
@@ -343,6 +344,8 @@ export interface BackendPipelineEvent {
   parser: 'deterministic' | 'semantic' | 'atlas' | 'none' | string;
   nlp: BackendNlpState;
   plan: VisualPlan;
+  active_concept?: string | null;
+  active_visual_id?: string | null;
   timeline_entry?: BackendTimelineEntry | null;
 }
 

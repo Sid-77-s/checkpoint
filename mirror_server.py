@@ -79,10 +79,10 @@ def run_server(args: argparse.Namespace) -> int:
     def _shutdown_signal_handler(signum, _frame) -> None:
         if not shutdown_once.is_set():
             shutdown_once.set()
-            logger.info("Received signal %s; shutting down Magic Mirror…", signum)
-            session.stop()
             if server is not None:
                 threading.Thread(target=server.shutdown, daemon=True).start()
+            elif signum == signal.SIGINT:
+                raise KeyboardInterrupt
 
     if threading.current_thread() is threading.main_thread():
         signal.signal(signal.SIGINT, _shutdown_signal_handler)
