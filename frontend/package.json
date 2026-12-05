@@ -1,0 +1,32 @@
+{
+  "name": "magic-mirror-frontend",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Standalone client-side Doodle AR & 3D Concept Visualizer for Magic Mirror",
+  "scripts": {
+    "sync-assets": "node scripts/sync-assets.mjs",
+    "predev": "npm run sync-assets",
+    "prebuild": "npm run sync-assets",
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview",
+    "test:unit": "tsx --test tests/unit/*.test.ts",
+    "test:e2e": "playwright test"
+  },
+  "dependencies": {
+    "@fontsource/fredoka": "^5.2.5",
+    "@fontsource/jetbrains-mono": "^5.2.5",
+    "@fontsource/patrick-hand": "^5.2.5",
+    "three": "^0.174.0"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.58.2",
+    "@types/node": "^22.13.10",
+    "@types/three": "^0.174.0",
+    "playwright": "^1.58.2",
+    "tsx": "^4.19.3",
+    "typescript": "^5.8.2",
+    "vite": "^6.2.2"
+  }
+}

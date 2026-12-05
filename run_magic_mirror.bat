@@ -1,15 +1,30 @@
 @echo off
-title Magic Mirror — Multimodal Spatial Visualization System
+title Magic Mirror — Full-Stack Multimodal Visualization System
 cd /d "%~dp0"
 echo ============================================================
-echo   Magic Mirror - Real-Time Multimodal Visualization
+echo   Magic Mirror - Full-Stack Multimodal Visualization
 echo ============================================================
-echo Starting camera, microphone, YOLO/MediaPipe, and NLP...
 echo.
+
 set PYTHONPATH=.;MagicMirror_Visualisation;magic_mirror_nlp/nlp/sandbox;magic_mirror_nlp/nlp
-.venv\Scripts\python.exe integration_live_demo.py --show-hud %*
+
+if not exist "frontend\dist\index.html" (
+    echo Building frontend bundle...
+    pushd frontend
+    call npm run build
+    if %ERRORLEVEL% NEQ 0 (
+        popd
+        echo Frontend build failed with code %ERRORLEVEL%.
+        pause
+        exit /b %ERRORLEVEL%
+    )
+    popd
+)
+
+echo Starting Magic Mirror backend and web UI (http://127.0.0.1:8765)...
+.venv\Scripts\python.exe mirror_server.py %*
 if %ERRORLEVEL% NEQ 0 (
     echo.
     echo System exited with code %ERRORLEVEL%.
+    pause
 )
-pause

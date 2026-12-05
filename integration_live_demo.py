@@ -206,7 +206,12 @@ _C_ACTION        = (50,  200, 255)  # bright for active action
 class LiveState:
     """Thread-safe container for latest NLP + multimodal data."""
 
-    def __init__(self, generation_engine: Optional[GenerationEngine] = None, diagnostic_sink=None) -> None:
+    def __init__(
+        self,
+        generation_engine: Optional[GenerationEngine] = None,
+        diagnostic_sink=None,
+        on_state_change=None,
+    ) -> None:
         self._lock = threading.Lock()
         self.transcript: str = ""
         self.is_partial: bool = False
@@ -218,8 +223,18 @@ class LiveState:
         self.active_visual_id: Optional[str] = None
         self.gen_engine: Optional[GenerationEngine] = generation_engine or _GEN_ENGINE
         self.diagnostic_sink = diagnostic_sink
+        self.on_state_change = on_state_change
         if self.gen_engine and diagnostic_sink:
             self.gen_engine.set_animation_diagnostic_sink(self._emit_diagnostic)
+
+    def _notify_state_change(self, event_type: str, payload: dict) -> None:
+        cb = self.on_state_change
+        if cb is None:
+            return
+        try:
+            cb(event_type, payload)
+        except Exception as exc:
+            logger.debug("on_state_change callback error: %s", exc)
 
     def _emit_diagnostic(self, event: dict) -> None:
         if not self.diagnostic_sink:
@@ -235,6 +250,7 @@ class LiveState:
         with self._lock:
             self.transcript = text
             self.is_partial = partial
+        self._notify_state_change("transcript", {"text": text, "is_partial": partial})
 
     def update_nlp(self, raw_json: dict) -> None:
         with self._lock:
@@ -251,6 +267,7 @@ class LiveState:
             if seg:
                 self.transcript = seg
                 self.is_partial = raw_json.get("is_partial", False)
+        self._notify_state_change("nlp", {"raw_json": raw_json})
 
     @staticmethod
     def _is_valid_concept(concept: Optional[str]) -> bool:
@@ -402,6 +419,7 @@ class LiveState:
             elif plan.action not in (ActionType.NONE, None):
                 if self._is_valid_concept(plan.concept):
                     self.active_concept = plan.concept.strip()
+        self._notify_state_change("plan", {"plan": plan, "correlation_id": correlation_id})
 
     def snapshot(self):
         with self._lock:
