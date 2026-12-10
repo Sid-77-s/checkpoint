@@ -529,8 +529,74 @@ def test_http_post_mirror_audio_end_to_end(tmp_path):
         assert body["pipeline_status"] == "deterministic"
         assert body["state"]["active_concept"] == "dog"
         assert body["state"]["plan"]["action"] == "CREATE"
+
+        # Verify SSE /api/events sends Connection: close consistent with close_connection = True
+        sse_req = urllib.request.Request(f"http://127.0.0.1:{port}/api/events", method="GET")
+        with urllib.request.urlopen(sse_req, timeout=5.0) as sse_resp:
+            assert sse_resp.status == 200
+            assert sse_resp.headers.get("Connection", "").lower() == "close"
     finally:
         session.stop()
         srv.shutdown()
         srv.server_close()
         t_srv.join(timeout=2.0)
+
+
+def test_repeat_unavailable_concept_preserves_error_in_livestate_and_runtime(tmp_path):
+    from integration.runtime.multimodal_runtime import MultimodalRuntime
+    from integration_live_demo import LiveState
+
+    store = ConceptAssetStore(asset_dir=tmp_path)
+    gen = GenerationEngine(asset_store=store, asset_dir=tmp_path)
+    runtime = MultimodalRuntime()
+    live_state = LiveState(generation_engine=gen)
+    try:
+        payload1 = parse_simple_command("show me missing widget")
+        assert payload1 is not None
+        plan1 = runtime.process_nlp_update(json.dumps(payload1))
+        assert plan1 is not None and plan1.action == ActionType.CREATE
+        live_state.update_plan(plan1)
+        assert live_state.active_visual_id is None
+        assert isinstance(live_state.generation_error, str) and live_state.generation_error.strip()
+        assert "missing widget" in live_state.generation_error.lower()
+
+        # Repeating the same unavailable concept without external visual_state pruning
+        # triggers ActionType.UPDATE from VisualPlanner; LiveState must NOT clear generation_error.
+        payload2 = parse_simple_command("show me missing widget")
+        assert payload2 is not None
+        plan2 = runtime.process_nlp_update(json.dumps(payload2))
+        assert plan2 is not None and plan2.action == ActionType.UPDATE
+        live_state.update_plan(plan2)
+        assert live_state.active_visual_id is None
+        assert isinstance(live_state.generation_error, str) and live_state.generation_error.strip()
+        assert "missing widget" in live_state.generation_error.lower()
+    finally:
+        gen.shutdown(wait=True)
+        gen.instant_engine.shutdown()
+
+
+def test_repeat_unavailable_concept_preserves_error_in_live_mirror_session(tmp_path):
+    store = ConceptAssetStore(asset_dir=tmp_path)
+    gen = GenerationEngine(asset_store=store, asset_dir=tmp_path)
+    session = LiveMirrorSession(
+        auto_start_hardware=False,
+        asset_store=store,
+        generation_engine=gen,
+    )
+    session.start()
+    try:
+        snap1 = session.submit_command("missing widget")
+        assert snap1["plan"]["action"] == "CREATE"
+        assert snap1["active_visual_id"] is None
+        assert isinstance(snap1["generation_error"], str) and snap1["generation_error"].strip()
+        assert "missing widget" in snap1["generation_error"].lower()
+        assert "missing_widget" not in session.runtime.engine.visual_state.active_visuals
+
+        snap2 = session.submit_command("missing widget")
+        assert snap2["plan"]["action"] == "CREATE"
+        assert snap2["active_visual_id"] is None
+        assert isinstance(snap2["generation_error"], str) and snap2["generation_error"].strip()
+        assert "missing widget" in snap2["generation_error"].lower()
+        assert "missing_widget" not in session.runtime.engine.visual_state.active_visuals
+    finally:
+        session.stop()

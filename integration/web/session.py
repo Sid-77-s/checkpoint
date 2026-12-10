@@ -1573,6 +1573,10 @@ class LiveMirrorSession:
             active_visual_id = self.live_state.active_visual_id
             generation_error = self.live_state.generation_error
 
+        if plan.action == ActionType.CREATE and generation_error and plan.visual_id:
+            with self._runtime_lock:
+                self.runtime.engine.visual_state.remove_visual(plan.visual_id)
+
         if plan.action == ActionType.REMOVE or (plan.action == ActionType.CREATE and generation_error):
             self._sync_fast_proc_active(None, None)
         elif plan.action in (ActionType.CREATE, ActionType.UPDATE, ActionType.MOVE, ActionType.ANIMATE):

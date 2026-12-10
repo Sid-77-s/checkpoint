@@ -685,4 +685,282 @@ describe('Backend Origin Config, Health Probing & Cross-Origin Stream Safety', (
       }
     }
   });
+
+  it('MirrorClient falls back to /api/state polling when EventSource opens with 0 events and stops when SSE events arrive', async () => {
+    class MockEventSource {
+      static readonly CONNECTING = 0;
+      static readonly OPEN = 1;
+      static readonly CLOSED = 2;
+      static instances: MockEventSource[] = [];
+
+      readonly url: string;
+      readyState = MockEventSource.CONNECTING;
+      closed = false;
+      onopen: ((ev: Event) => void) | null = null;
+      onerror: ((ev: Event) => void) | null = null;
+      private listeners = new Map<string, Set<(ev: MessageEvent<string>) => void>>();
+
+      constructor(url: string) {
+        this.url = url;
+        MockEventSource.instances.push(this);
+      }
+
+      addEventListener(type: string, cb: (ev: MessageEvent<string>) => void): void {
+        let set = this.listeners.get(type);
+        if (!set) {
+          set = new Set();
+          this.listeners.set(type, set);
+        }
+        set.add(cb);
+      }
+
+      close(): void {
+        this.closed = true;
+        this.readyState = MockEventSource.CLOSED;
+      }
+
+      triggerOpen(): void {
+        this.readyState = MockEventSource.OPEN;
+        this.onopen?.({} as Event);
+      }
+
+      dispatchServerEvent(type: string, data?: unknown): void {
+        const payload =
+          typeof data === 'string' ? data : data === undefined ? '' : JSON.stringify(data);
+        const ev = { data: payload } as MessageEvent<string>;
+        for (const cb of this.listeners.get(type) ?? []) {
+          cb(ev);
+        }
+      }
+    }
+
+    const makeSnapshot = (frameId: number, transcriptText: string, seq = frameId): BackendStateSnapshot => ({
+      transcript: { text: transcriptText, is_partial: false, source: 'whisper', timestamp: frameId },
+      nlp: { intent: 'demonstrating', confidence: 0.9, entities: [], coreference_resolutions: [], parser: 'semantic' },
+      plan: null,
+      active_concept: frameId >= 2 ? 'Saturn' : null,
+      active_visual_id: frameId >= 2 ? 'saturn' : null,
+      generation_error: null,
+      vision: {
+        seq,
+        frame_id: frameId,
+        left_hand_gesture: 'none',
+        right_hand_gesture: 'pointing',
+        anchor_mode: 'auto',
+        anchor_locked: false,
+        pointing_spot: [0.5, 0.5],
+        visual_opportunity: { available: false, type: null, bbox: null, center: null, region_label: null },
+      },
+      hardware: {
+        camera_active: true,
+        camera_label: 'Live Camera',
+        mic_active: true,
+        mic_label: 'Whisper Mic On',
+      },
+      timeline: [],
+    });
+
+    const prevEventSourceDesc = Object.getOwnPropertyDescriptor(globalThis, 'EventSource');
+    const prevFetchDesc = Object.getOwnPropertyDescriptor(globalThis, 'fetch');
+
+    try {
+      MockEventSource.instances = [];
+      (globalThis as Record<string, unknown>).EventSource = MockEventSource;
+
+      let stateFetchCount = 0;
+      const pollResponses: BackendStateSnapshot[] = [
+        makeSnapshot(1, 'Initial resync', 1),
+        makeSnapshot(2, 'Show me Saturn', 2),
+        makeSnapshot(3, 'Rotate it faster', 3),
+        // Stale vision regression test: seq=1 < current seq=3 should keep seq=3
+        makeSnapshot(1, 'Follow-up transcript', 1),
+      ];
+
+      (globalThis as Record<string, unknown>).fetch = async (url: string) => {
+        if (url === 'https://demo.trycloudflare.com/api/state') {
+          const idx = Math.min(stateFetchCount, pollResponses.length - 1);
+          stateFetchCount += 1;
+          return {
+            ok: true,
+            status: 200,
+            headers: { get: () => 'application/json' },
+            json: async () => pollResponses[idx],
+          };
+        }
+        return { ok: false, status: 404 };
+      };
+
+      const receivedSnapshots: BackendStateSnapshot[] = [];
+      const client = new MirrorClient({
+        baseUrl: 'https://demo.trycloudflare.com',
+        sseFallbackDelayMs: 25,
+        pollIntervalMs: 20,
+        onSnapshot: (snap) => receivedSnapshots.push(snap),
+      });
+
+      client.connect();
+      assert.equal(MockEventSource.instances.length, 1);
+      const es1 = MockEventSource.instances[0];
+      // Simulate Cloudflare quick tunnel: 200 OK onopen fires, but 0 SSE body events arrive
+      es1.triggerOpen();
+
+      // Wait long enough for watchdog (25ms) + multiple poll intervals (20ms each)
+      await new Promise((r) => setTimeout(r, 120));
+
+      assert.ok(stateFetchCount >= 3, `expected >= 3 /api/state fetches via fallback polling, got ${stateFetchCount}`);
+      assert.ok(
+        receivedSnapshots.some((s) => s.transcript.text === 'Show me Saturn' && s.active_concept === 'Saturn'),
+        'expected polled snapshot to deliver updated transcript and active_concept'
+      );
+      const latestSnap = receivedSnapshots[receivedSnapshots.length - 1];
+      assert.equal(latestSnap.vision.seq, 3, 'stale vision in polled snapshot must not overwrite newer vision.seq');
+
+      // Real SSE 'snapshot' event must stop polling automatically
+      es1.dispatchServerEvent('snapshot', makeSnapshot(10, 'SSE recovered', 10));
+      const countAfterSseSnapshot = stateFetchCount;
+      await new Promise((r) => setTimeout(r, 90));
+      assert.equal(
+        stateFetchCount,
+        countAfterSseSnapshot,
+        'polling must stop after a real SSE snapshot event arrives'
+      );
+      assert.equal(receivedSnapshots[receivedSnapshots.length - 1].transcript.text, 'SSE recovered');
+      client.disconnect();
+
+      // Real SSE 'heartbeat' event must also stop fallback polling
+      stateFetchCount = 0;
+      const client2 = new MirrorClient({
+        baseUrl: 'https://demo.trycloudflare.com',
+        sseFallbackDelayMs: 25,
+        pollIntervalMs: 20,
+      });
+      client2.connect();
+      const es2 = MockEventSource.instances[1];
+      es2.triggerOpen();
+      await new Promise((r) => setTimeout(r, 80));
+      assert.ok(stateFetchCount >= 2, `expected polling before heartbeat, got ${stateFetchCount}`);
+
+      es2.dispatchServerEvent('heartbeat');
+      const countAfterHeartbeat = stateFetchCount;
+      await new Promise((r) => setTimeout(r, 90));
+      assert.equal(
+        stateFetchCount,
+        countAfterHeartbeat,
+        'polling must stop after an SSE heartbeat event arrives'
+      );
+      client2.disconnect();
+    } finally {
+      if (prevEventSourceDesc) {
+        Object.defineProperty(globalThis, 'EventSource', prevEventSourceDesc);
+      } else {
+        delete (globalThis as Record<string, unknown>).EventSource;
+      }
+      if (prevFetchDesc) {
+        Object.defineProperty(globalThis, 'fetch', prevFetchDesc);
+      } else {
+        delete (globalThis as Record<string, unknown>).fetch;
+      }
+    }
+  });
+
+  it('MirrorClient.disconnect() clears watchdog/poll/reconnect timers cleanly and tolerates missing EventSource/fetch', async () => {
+    class MinimalMockEventSource {
+      static readonly CLOSED = 2;
+      readyState = 1;
+      closed = false;
+      onopen: ((ev: Event) => void) | null = null;
+      onerror: ((ev: Event) => void) | null = null;
+      addEventListener(): void {}
+      close(): void {
+        this.closed = true;
+        this.readyState = MinimalMockEventSource.CLOSED;
+      }
+    }
+
+    const prevEventSourceDesc = Object.getOwnPropertyDescriptor(globalThis, 'EventSource');
+    const prevFetchDesc = Object.getOwnPropertyDescriptor(globalThis, 'fetch');
+
+    try {
+      // 1. Safe when EventSource and fetch are omitted
+      delete (globalThis as Record<string, unknown>).EventSource;
+      delete (globalThis as Record<string, unknown>).fetch;
+      const bareClient = new MirrorClient({ sseFallbackDelayMs: 15, pollIntervalMs: 15 });
+      bareClient.connect();
+      await new Promise((r) => setTimeout(r, 40));
+      bareClient.disconnect();
+      assert.equal(bareClient.isConnected(), false);
+
+      // 2. disconnect() clears active polling and watchdog timers so no fetches occur afterward
+      (globalThis as Record<string, unknown>).EventSource = MinimalMockEventSource;
+      let fetchCalls = 0;
+      (globalThis as Record<string, unknown>).fetch = async () => {
+        fetchCalls += 1;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            transcript: { text: '', is_partial: false, source: 'whisper', timestamp: 1 },
+            nlp: { intent: 'idle', confidence: 0, entities: [], coreference_resolutions: [], parser: 'none' },
+            plan: null,
+            active_concept: null,
+            active_visual_id: null,
+            vision: {
+              frame_id: 1,
+              left_hand_gesture: 'none',
+              right_hand_gesture: 'none',
+              anchor_mode: 'auto',
+              anchor_locked: false,
+              pointing_spot: [0.5, 0.5],
+              visual_opportunity: { available: false, type: null, bbox: null, center: null, region_label: null },
+            },
+            hardware: {
+              camera_active: false,
+              camera_label: 'Off',
+              mic_active: false,
+              mic_label: 'Off',
+            },
+            timeline: [],
+          }),
+        };
+      };
+
+      const client = new MirrorClient({
+        baseUrl: 'https://demo.trycloudflare.com',
+        sseFallbackDelayMs: 20,
+        pollIntervalMs: 15,
+      });
+      client.connect();
+      await new Promise((r) => setTimeout(r, 70));
+      assert.ok(fetchCalls >= 2);
+
+      client.disconnect();
+      const countAtDisconnect = fetchCalls;
+      const internal = client as unknown as {
+        sseWatchdogTimer: unknown;
+        pollTimer: unknown;
+        reconnectTimer: unknown;
+        sseEventReceived: boolean;
+        pollingActive: boolean;
+      };
+      assert.equal(internal.sseWatchdogTimer, null);
+      assert.equal(internal.pollTimer, null);
+      assert.equal(internal.reconnectTimer, null);
+      assert.equal(internal.sseEventReceived, false);
+      assert.equal(internal.pollingActive, false);
+
+      await new Promise((r) => setTimeout(r, 70));
+      assert.equal(fetchCalls, countAtDisconnect, 'no /api/state poll requests should fire after disconnect()');
+    } finally {
+      if (prevEventSourceDesc) {
+        Object.defineProperty(globalThis, 'EventSource', prevEventSourceDesc);
+      } else {
+        delete (globalThis as Record<string, unknown>).EventSource;
+      }
+      if (prevFetchDesc) {
+        Object.defineProperty(globalThis, 'fetch', prevFetchDesc);
+      } else {
+        delete (globalThis as Record<string, unknown>).fetch;
+      }
+    }
+  });
 });

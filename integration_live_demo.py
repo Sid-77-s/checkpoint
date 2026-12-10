@@ -436,20 +436,48 @@ class LiveState:
                     self.active_concept = plan.concept.strip()
 
             elif plan.action == ActionType.UPDATE:
-                self.generation_error = None
                 target_id = plan.visual_id or self.active_visual_id
-                self._sync_anchor_state_locked(plan, scene_state=scene_state)
-                if self.gen_engine and target_id:
-                    scale = plan.spatial.scale if plan.spatial else None
-                    pos = plan.spatial.position if plan.spatial else None
-                    updates = {"scale": scale, "position": pos}
-                    for prop in (plan.semantic_state.properties if plan.semantic_state else []):
-                        name, _, value = prop.partition(":")
-                        if name.casefold() == "color" and value.casefold() in color_names:
-                            updates["color"] = color_names[value.casefold()]
-                    self.gen_engine.update_representation(target_id, updates)
-                if self._is_valid_concept(plan.concept):
-                    self.active_concept = plan.concept.strip()
+                has_active_rep = False
+                if target_id:
+                    if self.active_visual_id == target_id or self.gen_engine is None:
+                        has_active_rep = True
+                    else:
+                        get_model_fn = getattr(self.gen_engine, "get_model", None)
+                        if callable(get_model_fn):
+                            has_active_rep = get_model_fn(target_id) is not None
+                        else:
+                            instant_engine = getattr(self.gen_engine, "instant_engine", None)
+                            active_visuals = getattr(instant_engine, "_active_visuals", None)
+                            if isinstance(active_visuals, dict):
+                                has_active_rep = target_id in active_visuals
+
+                if not has_active_rep:
+                    cleaned = (
+                        plan.concept.strip()
+                        if self._is_valid_concept(plan.concept)
+                        else (self.active_concept or target_id or "concept")
+                    )
+                    if not self.generation_error:
+                        self.generation_error = f"Representation unavailable for '{cleaned}'."
+                    self.active_visual_id = None
+                    self.active_anchor_target = None
+                    self.active_anchor_bbox = None
+                    if self._is_valid_concept(plan.concept):
+                        self.active_concept = plan.concept.strip()
+                else:
+                    self.generation_error = None
+                    self._sync_anchor_state_locked(plan, scene_state=scene_state)
+                    if self.gen_engine and target_id:
+                        scale = plan.spatial.scale if plan.spatial else None
+                        pos = plan.spatial.position if plan.spatial else None
+                        updates = {"scale": scale, "position": pos}
+                        for prop in (plan.semantic_state.properties if plan.semantic_state else []):
+                            name, _, value = prop.partition(":")
+                            if name.casefold() == "color" and value.casefold() in color_names:
+                                updates["color"] = color_names[value.casefold()]
+                        self.gen_engine.update_representation(target_id, updates)
+                    if self._is_valid_concept(plan.concept):
+                        self.active_concept = plan.concept.strip()
 
             elif plan.action == ActionType.ANIMATE:
                 # ANIMATE preserves visual identity and active representation without re-creating
@@ -1199,9 +1227,12 @@ def run(
             cur_scene = shared_scene[0]
         live_state.update_plan(plan, correlation_id=trace.current_id, scene_state=cur_scene)
 
+        with live_state._lock:
+            failed_create = plan.action == ActionType.CREATE and bool(live_state.generation_error)
+        if failed_create and plan.visual_id:
+            runtime.engine.visual_state.remove_visual(plan.visual_id)
+
         if pipeline is not None and hasattr(pipeline, "opportunity_detector"):
-            with live_state._lock:
-                failed_create = plan.action == ActionType.CREATE and bool(live_state.generation_error)
             if failed_create:
                 return
             anchor_target = live_state._extract_anchor_target(plan)
