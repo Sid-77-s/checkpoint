@@ -10,6 +10,7 @@ Provides:
 
 from __future__ import annotations
 
+import inspect
 from typing import List, Optional, Tuple
 import cv2
 import numpy as np
@@ -316,6 +317,43 @@ class SoftwareRenderer3D:
             base_rot_arr += np.array(manual_rotation, dtype=np.float32)
         base_model_rot = make_rotation_matrix(base_rot_arr)
 
+        screen_offset: Optional[np.ndarray] = None
+        if isinstance(model.metadata, dict) and "screen_position" in model.metadata:
+            sp = model.metadata.get("screen_position")
+            if sp is not None and len(sp) >= 3:
+                screen_offset = np.array([float(sp[0]), float(sp[1]), float(sp[2])], dtype=np.float32)
+        elif getattr(model.animation_fn, "_is_animation_engine_wrapper", False):
+            try:
+                nonlocals = inspect.getclosurevars(model.animation_fn).nonlocals
+                eng = nonlocals.get("engine_ref")
+                vid = nonlocals.get("visual_id")
+                if eng is not None and vid is not None:
+                    base_pose = getattr(eng, "_base_poses", {}).get(vid)
+                    if base_pose is not None:
+                        bp = base_pose[0]
+                        if (
+                            bp is not None
+                            and len(bp) >= 3
+                            and abs(float(bp[2])) < 1e-4
+                            and 0.0 <= float(bp[0]) <= 1.0
+                            and 0.0 <= float(bp[1]) <= 1.0
+                            and (abs(float(bp[0])) > 1e-6 or abs(float(bp[1])) > 1e-6)
+                        ):
+                            screen_offset = np.array([float(bp[0]), float(bp[1]), float(bp[2])], dtype=np.float32)
+            except Exception:
+                pass
+        else:
+            rp = getattr(model.root, "position", None)
+            if (
+                rp is not None
+                and len(rp) >= 3
+                and abs(float(rp[2])) < 1e-4
+                and 0.0 <= float(rp[0]) <= 1.0
+                and 0.0 <= float(rp[1]) <= 1.0
+                and (abs(float(rp[0])) > 1e-6 or abs(float(rp[1])) > 1e-6)
+            ):
+                screen_offset = np.array([float(rp[0]), float(rp[1]), float(rp[2])], dtype=np.float32)
+
         mesh_instances = model.get_all_meshes_with_transforms(t=t)
         if not mesh_instances:
             return False
@@ -338,6 +376,10 @@ class SoftwareRenderer3D:
             prim_idx, prim_normals, prim_centers, prim_colors, can_cull = _prepare_mesh_primitives(mesh)
             if len(prim_idx) == 0:
                 continue
+
+            if screen_offset is not None:
+                local_world_mat = local_world_mat.copy()
+                local_world_mat[:3, 3] = local_world_mat[:3, 3] - screen_offset
 
             full_world = base_model_rot @ local_world_mat
             rot_scale = full_world[:3, :3]

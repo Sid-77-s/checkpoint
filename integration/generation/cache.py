@@ -14,7 +14,7 @@ from typing import Dict, Optional, Union
 import cv2
 import numpy as np
 
-from MagicMirror_Visualisation.src.perception.assets import ConceptAsset, ConceptAssetStore
+from integration.adapters.asset_store import ConceptAsset, ConceptAssetStore
 from integration.generation.schemas import GenerationResult, JobState
 
 logger = logging.getLogger(__name__)

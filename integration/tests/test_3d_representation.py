@@ -32,7 +32,7 @@ import cv2
 import numpy as np
 import pytest
 
-from MagicMirror_Visualisation.src.perception.assets import (
+from integration.adapters.asset_store import (
     ConceptAsset,
     ConceptAssetStore,
     render_box_and_asset,

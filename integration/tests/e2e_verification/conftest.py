@@ -425,7 +425,7 @@ def isolated_nlp_outputs(tmp_path, monkeypatch):
 @pytest.fixture
 def isolated_generation_engine(tmp_path):
     """Isolated ConceptAssetStore + GenerationEngine backed by local CC0 assets and catalogue.db."""
-    from MagicMirror_Visualisation.src.perception.assets import ConceptAssetStore
+    from integration.adapters.asset_store import ConceptAssetStore
     from integration.generation import GenerationEngine
 
     store = ConceptAssetStore(asset_dir=tmp_path / "store_assets")
@@ -548,7 +548,7 @@ def isolated_live_demo_env(tmp_path, monkeypatch, cv2_window_cleanup):
     to repo latency_trace.jsonl or shuts down shared production singletons.
     """
     import integration_live_demo as demo
-    from MagicMirror_Visualisation.src.perception.assets import ConceptAssetStore
+    from integration.adapters.asset_store import ConceptAssetStore
     from integration.generation import GenerationEngine
 
     trace_path = tmp_path / "latency_trace_test.jsonl"

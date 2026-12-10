@@ -2,6 +2,13 @@
 integration/generation — Instant Multimodal 3D Representation Subsystem for Magic Mirror.
 """
 
+import sys
+from pathlib import Path
+
+_VIS_SRC = Path(__file__).resolve().parents[2] / "MagicMirror_Visualisation"
+if _VIS_SRC.is_dir() and str(_VIS_SRC) not in sys.path:
+    sys.path.insert(0, str(_VIS_SRC))
+
 from integration.generation.schemas import (
     GenerationMode,
     GenerationRequest,

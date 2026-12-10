@@ -765,7 +765,7 @@ def test_f6_overlay_visual_quality_and_soft_shadow():
 
 def test_f6_render_box_and_asset_bgra_alpha_compositing():
     """F6: render_box_and_asset composites BGRA 2D assets using alpha channel without overwriting transparent pixels."""
-    from MagicMirror_Visualisation.src.perception.assets import ConceptAsset, render_box_and_asset
+    from integration.adapters.asset_store import ConceptAsset, render_box_and_asset
 
     bgra = np.zeros((100, 100, 4), dtype=np.uint8)
     bgra[25:75, 25:75] = (20, 220, 40, 255)  # opaque green square inside transparent border

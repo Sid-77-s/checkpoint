@@ -7,7 +7,7 @@ from integration.generation.instant_engine import InstantRepresentationEngine
 from integration.generation.renderer3d import SoftwareRenderer3D
 from integration.generation.engine import GenerationEngine
 from integration.generation.schemas import GenerationRequest
-from MagicMirror_Visualisation.src.perception.assets import ConceptAssetStore
+from integration.adapters.asset_store import ConceptAssetStore
 
 
 FIXTURE = "integration/tests/fixtures/glb_real_world/BoxTextured.glb"

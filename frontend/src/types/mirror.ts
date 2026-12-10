@@ -311,11 +311,42 @@ export interface BackendVisionState {
   visual_opportunity: BackendVisualOpportunity;
 }
 
+export type RuntimeEngineMode = 'local' | 'web';
+export type ListeningMode = 'continuous' | 'wake_word' | 'push_to_talk';
+
+export interface AudioGateTelemetry {
+  rms: number;
+  noiseFloor: number;
+  onsetThreshold: number;
+  inSpeech: boolean;
+  mode: ListeningMode;
+  rejectedHallucinations?: number;
+  statusText?: string;
+}
+
+export interface MediaDeviceOption {
+  deviceId: string;
+  label: string;
+  kind: 'videoinput' | 'audioinput';
+}
+
+export interface BackendAudioDiagnostics {
+  rms: number;
+  noise_floor: number;
+  onset_threshold: number;
+  in_speech: boolean;
+  mode: ListeningMode | string;
+  rejected_hallucinations?: number;
+}
+
 export interface BackendHardwareState {
   camera_active: boolean;
   camera_label: string;
   mic_active: boolean;
   mic_label: string;
+  mic_mode?: ListeningMode;
+  ptt_active?: boolean;
+  audio?: BackendAudioDiagnostics;
 }
 
 export interface BackendTimelineEntry {
@@ -334,6 +365,7 @@ export interface BackendStateSnapshot {
   plan: VisualPlan | null;
   active_concept: string | null;
   active_visual_id: string | null;
+  generation_error?: string | null;
   vision: BackendVisionState;
   hardware: BackendHardwareState;
   timeline: BackendTimelineEntry[];
@@ -346,6 +378,7 @@ export interface BackendPipelineEvent {
   plan: VisualPlan;
   active_concept?: string | null;
   active_visual_id?: string | null;
+  generation_error?: string | null;
   timeline_entry?: BackendTimelineEntry | null;
 }
 
@@ -364,8 +397,11 @@ export interface BackendHealthStatus {
   mic: {
     enabled: boolean;
     listening: boolean;
+    mode?: ListeningMode;
+    ptt_active?: boolean;
     device: number;
   };
+  audio?: BackendAudioDiagnostics;
   whisper: {
     ready: boolean;
     model?: string;
@@ -381,6 +417,7 @@ export interface BackendHealthStatus {
 
 export interface BackendControlResponse {
   ok: boolean;
+  text?: string;
   state?: BackendStateSnapshot;
   error?: string;
 }

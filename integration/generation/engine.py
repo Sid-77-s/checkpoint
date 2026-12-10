@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Optional, Set, Union
 import numpy as np
 
-from MagicMirror_Visualisation.src.perception.assets import (
+from integration.adapters.asset_store import (
     ConceptAsset,
     ConceptAssetStore,
     get_global_asset_store,

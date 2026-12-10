@@ -31,19 +31,35 @@ def _entry(file="models/box.glb", **overrides):
 
 def test_starter_manifest_retains_37_targets_and_validates_populated_models():
     path = "assets/starter_pack/manifest.json"
-    payload = json.loads(open(path, encoding="utf-8").read())
-    planned = [item for item in payload["assets"] if item["id"].startswith("planned-")]
-    populated = [item for item in payload["assets"] if item["id"].startswith("starter-")]
+    with open(path, encoding="utf-8") as fh:
+        payload = json.load(fh)
+    assert payload.get("manifest_version") == "2.0.0"
+    models = payload["models"]
+    assert len(models) == 220
     report = validate_manifest(path)
-    assert len(planned) == 37
-    assert report["total"] == len(payload["assets"])
-    assert report["valid_count"] == len(populated)
-    assert report["excluded_count"] == len(planned)
-    assert {item["id"] for item in report["valid"]} == {item["id"] for item in populated}
-    assert all(all(item.get(key) for key in ("license", "source_url", "author", "attribution", "required_notice")) for item in populated)
-    assert {"everyday objects", "animals and nature", "anatomy and science", "space", "vehicles and machinery", "geometry and education"} <= {
-        item["category"] for item in planned
-    }
+    assert report["total"] == 220
+    assert report["valid_count"] == 220
+    assert report["excluded_count"] == 0
+    assert {item["id"] for item in report["valid"]} == {item["uid"] for item in models}
+    assert all(
+        all(item.get(key) for key in ("uid", "name", "file", "license", "category"))
+        for item in models
+    )
+    assert {
+        "Astronomy and Space",
+        "Chemistry and the Periodic Table",
+        "Physics and Mathematics",
+        "Biology and Human Anatomy",
+        "Animals and Wildlife",
+        "Everyday Objects and Furniture",
+    } <= {item["category"] for item in models}
+
+
+def test_root_manifest_validates_all_220_models():
+    report = validate_manifest("assets/manifest.json")
+    assert report["total"] == 220
+    assert report["valid_count"] == 220
+    assert report["excluded_count"] == 0
 
 def test_manifest_rejects_unknown_license_missing_file_and_malformed_glb(tmp_path):
     pack, manifest = _manifest(tmp_path, [
@@ -87,3 +103,22 @@ def test_non_allowlisted_license_and_path_escape_are_rejected(tmp_path):
     reasons = {x["id"]: x["reason"] for x in report["excluded"]}
     assert reasons["nc"] == "missing or non-allowlisted license"
     assert reasons["escape"] == "file must be pack-relative"
+
+    # Also verify v2.0.0 "models" manifest rejects path traversal outside models/
+    v2_pack = tmp_path / "v2pack"
+    v2_pack.mkdir()
+    (v2_pack / "models").mkdir()
+    shutil.copyfile(FIXTURE, v2_pack / "outside.glb")
+    v2_manifest = v2_pack / "manifest.json"
+    v2_manifest.write_text(
+        json.dumps({
+            "manifest_version": "2.0.0",
+            "models": [
+                {"uid": "v2-escape", "name": "Escape", "file": "../outside.glb", "license": "CC0-1.0"},
+            ],
+        }),
+        encoding="utf-8",
+    )
+    v2_report = validate_manifest(v2_manifest)
+    assert v2_report["valid_count"] == 0
+    assert v2_report["excluded"][0]["reason"] == "file must be pack-relative"

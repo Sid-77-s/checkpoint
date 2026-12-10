@@ -56,6 +56,13 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     )
     p.add_argument("--model", type=str, default=DEFAULT_OLLAMA_MODEL, help="Ollama model name for QwenExtractor")
     p.add_argument(
+        "--cors-origins",
+        type=str,
+        default=None,
+        dest="cors_origins",
+        help="Comma-separated allowed CORS origins (defaults to Magic Mirror web origins)",
+    )
+    p.add_argument(
         "--no-browser",
         action="store_true",
         default=False,
@@ -99,7 +106,17 @@ def run_server(args: argparse.Namespace) -> int:
         )
         session.start()
 
-        server = MirrorHttpServer((args.host, args.port), session=session)
+        raw_cors = getattr(args, "cors_origins", None)
+        cors_origins = (
+            [origin.strip() for origin in raw_cors.split(",") if origin.strip()]
+            if isinstance(raw_cors, str) and raw_cors.strip()
+            else None
+        )
+        server = MirrorHttpServer(
+            (args.host, args.port),
+            session=session,
+            cors_origins=cors_origins,
+        )
         url = f"http://{args.host}:{args.port}/"
         print("=" * 60)
         print("  Magic Mirror Web Backend Listening")

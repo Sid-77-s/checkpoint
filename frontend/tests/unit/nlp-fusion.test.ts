@@ -306,4 +306,102 @@ describe('Magic Mirror NLP & Multimodal Fusion', () => {
     assert.equal(plan.concept, 'earth');
     assert.ok(fusion);
   });
+
+  it('RC-5: strips punctuated fillers and trailing ?, handles bare pause/resume/stop, and blocks stop-word false positives', () => {
+    // 1. Comma-after-filler & trailing ? parsing
+    const pipeline = new MagicMirrorPipeline(catalog);
+
+    const redApple = pipeline.processText('Okay, show me a red apple.');
+    assert.equal(redApple.parser, 'deterministic');
+    assert.equal(redApple.plan.action, 'CREATE');
+    assert.equal(redApple.plan.concept, 'apple');
+    assert.ok(redApple.plan.semantic_state?.properties.includes('color:red'));
+    const appleId = redApple.plan.visual_id;
+    assert.ok(appleId);
+
+    const spin = pipeline.processText('Okay, make it spin.');
+    assert.equal(spin.parser, 'deterministic');
+    assert.equal(spin.plan.action, 'ANIMATE');
+    assert.equal(spin.plan.visual_id, appleId);
+    assert.equal(spin.plan.animation?.type, 'spin');
+
+    const pauseFilled = pipeline.processText('Okay, pause the animation.');
+    assert.equal(pauseFilled.parser, 'deterministic');
+    assert.equal(pauseFilled.plan.action, 'ANIMATE');
+    assert.equal(pauseFilled.plan.visual_id, appleId);
+    assert.equal(pauseFilled.plan.concept, 'apple');
+    assert.equal(pauseFilled.plan.animation?.type, 'pause');
+    assert.equal(pauseFilled.plan.animation?.state, 'paused');
+
+    // Bare control verbs with active entity -> ANIMATE
+    const bareResume = pipeline.processText('Resume?');
+    assert.equal(bareResume.parser, 'deterministic');
+    assert.equal(bareResume.plan.action, 'ANIMATE');
+    assert.equal(bareResume.plan.visual_id, appleId);
+    assert.equal(bareResume.plan.animation?.type, 'resume');
+    assert.equal(bareResume.plan.animation?.state, 'resumed');
+
+    const barePause = pipeline.processText('Pause.');
+    assert.equal(barePause.parser, 'deterministic');
+    assert.equal(barePause.plan.action, 'ANIMATE');
+    assert.equal(barePause.plan.visual_id, appleId);
+    assert.equal(barePause.plan.animation?.type, 'pause');
+    assert.equal(barePause.plan.animation?.state, 'paused');
+
+    const bareStop = pipeline.processText('Stop!');
+    assert.equal(bareStop.parser, 'deterministic');
+    assert.equal(bareStop.plan.action, 'ANIMATE');
+    assert.equal(bareStop.plan.visual_id, appleId);
+    assert.equal(bareStop.plan.animation?.type, 'stop');
+    assert.equal(bareStop.plan.animation?.state, 'stopped');
+
+    // Trailing ? on creation ("Hey, show me a dragon?")
+    const dragon = pipeline.processText('Hey, show me a dragon?');
+    assert.equal(dragon.parser, 'deterministic');
+    assert.equal(dragon.plan.action, 'CREATE');
+    assert.equal(dragon.plan.concept, 'dragon');
+
+    // 2. Idle bare control verbs & stop-word collision probes -> ActionType.NONE, never summon Earth/Car/Lion/Test Tube
+    const idleProbes = [
+      'Okay, pause the animation.',
+      'Pause.',
+      'Resume?',
+      'Stop!',
+      'Make it go fast',
+      'Test',
+      'Just wait',
+      'Yes',
+      'Yeah',
+      'Not now',
+    ];
+    for (const phrase of idleProbes) {
+      const idlePipeline = new MagicMirrorPipeline(catalog);
+      const step = idlePipeline.processText(phrase);
+      assert.equal(
+        step.plan.action,
+        'NONE',
+        `Expected ActionType.NONE for idle probe "${phrase}", got ${step.plan.action} (${step.plan.concept ?? 'null'})`
+      );
+      assert.equal(idlePipeline.fusionEngine.getActiveVisual(), null);
+    }
+
+    // 3. SemanticExtractor stop-word token exclusion (never matches "the" -> Earth, "fast" -> Sports Car, "big"/"one" -> Lion/Formula 1 Car, "test" -> Test Tube)
+    const extractor = new SemanticExtractor(catalog);
+    for (const stopWordProbe of [
+      'Okay, pause the animation.',
+      'Make it go fast',
+      'Show me a big one',
+      'Test',
+    ]) {
+      assert.equal(
+        extractor.resolveConcept(stopWordProbe),
+        null,
+        `Expected SemanticExtractor.resolveConcept("${stopWordProbe}") to return null`
+      );
+    }
+    const bigOnePipeline = new MagicMirrorPipeline(catalog);
+    const bigOneStep = bigOnePipeline.processText('Show me a big one');
+    assert.notEqual(bigOneStep.plan.concept, 'lion');
+    assert.notEqual(bigOneStep.plan.concept, 'formula 1 car');
+  });
 });

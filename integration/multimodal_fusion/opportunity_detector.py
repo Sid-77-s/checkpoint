@@ -31,14 +31,20 @@ class OpportunityDetector:
         """
         # 1. No entities to visualize
         if not nlp_event.entities:
-            # Maybe it's a command to an existing visual (e.g. "remove it")
+            # Maybe it's a command to an existing visual (e.g. "remove it", "move it there")
             has_actionable_coref = False
             for coref in nlp_event.coreference_resolutions:
-                if visual_state.get_visual(coref.resolved_entity):
+                resolved = coref.resolved_entity or context.coreference_map.get(coref.text_reference.lower(), "")
+                if resolved and visual_state.get_visual(resolved):
                     has_actionable_coref = True
                     break
-                    
-            if not has_actionable_coref and not any(r.type in ['action', 'spatial'] for r in nlp_event.relationships):
+
+            text_lower = (nlp_event.text_segment or "").lower()
+            has_active_move_cue = bool(visual_state.active_visuals) and (
+                any(r.type in ("action", "spatial") for r in nlp_event.relationships)
+                or any(kw in text_lower for kw in ("move", "put", "place", "remove", "delete", "hide", "stop", "pause", "resume"))
+            )
+            if not has_actionable_coref and not has_active_move_cue and not any(r.type in ['action', 'spatial'] for r in nlp_event.relationships):
                 return False, 0.0, "No new entities or actionable references"
 
         # 2. Check intent

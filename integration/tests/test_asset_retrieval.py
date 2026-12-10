@@ -30,7 +30,7 @@ from integration.generation.instant_engine import InstantRepresentationEngine
 from integration.generation.model3d import Model3D, load_glb
 from integration.generation.renderer3d import SoftwareRenderer3D
 from integration.generation.schemas import GenerationRequest, JobState
-from MagicMirror_Visualisation.src.perception.assets import ConceptAssetStore
+from integration.adapters.asset_store import ConceptAssetStore
 
 FIXTURE_PATH = Path("integration/tests/fixtures/glb_real_world/BoxTextured.glb")
 

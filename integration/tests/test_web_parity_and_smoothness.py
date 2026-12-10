@@ -41,7 +41,7 @@ from integration.generation import GenerationEngine
 from integration.web.server import MirrorHttpServer
 from integration.web.session import LiveMirrorSession
 from MagicMirror_Visualisation.src.camera.capture import CapturedFrame
-from MagicMirror_Visualisation.src.perception.assets import ConceptAssetStore
+from integration.adapters.asset_store import ConceptAssetStore
 from MagicMirror_Visualisation.src.perception.models import (
     ActivityState,
     Gesture,

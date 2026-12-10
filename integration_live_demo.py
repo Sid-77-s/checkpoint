@@ -72,12 +72,13 @@ from config import (
 # Integration imports  (existing, unmodified)
 # ---------------------------------------------------------------------------
 from integration.runtime.multimodal_runtime import MultimodalRuntime
-from integration.multimodal_fusion.schemas import VisualPlan, ActionType
+from integration.multimodal_fusion.schemas import VisualPlan, ActionType, AnchorType
+from integration.multimodal_fusion.visual_planner import VisualPlanner
 
 # ---------------------------------------------------------------------------
 # Asset rendering & Hybrid Generation Engine  (new, additive)
 # ---------------------------------------------------------------------------
-from src.perception.assets import (
+from integration.adapters.asset_store import (
     ConceptAssetStore,
     render_box_and_asset,
     format_concept_label,
@@ -87,6 +88,7 @@ from integration.generation import (
     GenerationEngine,
     GenerationRequest,
     GenerationMode,
+    JobState,
     QualityTier,
 )
 from integration.generation.animation_engine import AnimationConfig, AnimationType
@@ -221,6 +223,9 @@ class LiveState:
         self.plan: Optional[VisualPlan] = None
         self.active_concept: Optional[str] = None
         self.active_visual_id: Optional[str] = None
+        self.generation_error: Optional[str] = None
+        self.active_anchor_target: Optional[str] = None
+        self.active_anchor_bbox: Optional[tuple] = None
         self.gen_engine: Optional[GenerationEngine] = generation_engine or _GEN_ENGINE
         self.diagnostic_sink = diagnostic_sink
         self.on_state_change = on_state_change
@@ -300,7 +305,48 @@ class LiveState:
             return False
         return True
 
-    def update_plan(self, plan: VisualPlan, correlation_id: Optional[str] = None) -> None:
+    @staticmethod
+    def _extract_anchor_target(plan: VisualPlan) -> Optional[str]:
+        if plan is None:
+            return None
+        if plan.spatial is not None:
+            cand = getattr(plan.spatial, "anchor_target", None) or getattr(plan.spatial, "anchor_id", None)
+            if isinstance(cand, str) and cand.strip():
+                return cand.strip().lower()
+        rels = list(getattr(plan.semantic_state, "relationships", []) or []) if plan.semantic_state else []
+        for r in rels:
+            rs = str(r).lower()
+            if "_anchored_on_" in rs:
+                return rs.rsplit("_anchored_on_", 1)[-1].strip()
+        return None
+
+    def _sync_anchor_state_locked(self, plan: VisualPlan, scene_state=None) -> None:
+        anchor_target = self._extract_anchor_target(plan)
+        if anchor_target == "auto":
+            self.active_anchor_target = None
+            self.active_anchor_bbox = None
+            return
+        if anchor_target in ("hand", "desk", "head", "person", "pointer"):
+            self.active_anchor_target = anchor_target
+            if anchor_target in ("desk", "head", "person", "pointer"):
+                _atype, _center, bbox, _pmode = VisualPlanner.resolve_anchor_position(
+                    anchor_target,
+                    scene_state=scene_state,
+                )
+                self.active_anchor_bbox = bbox
+            else:
+                self.active_anchor_bbox = None
+            return
+        if plan.spatial and plan.spatial.anchored and plan.spatial.position and len(plan.spatial.position) >= 2:
+            if plan.spatial.anchor_type == AnchorType.HAND:
+                self.active_anchor_target = "hand"
+                self.active_anchor_bbox = None
+            elif plan.spatial.anchor_type == AnchorType.POINTING:
+                self.active_anchor_target = "pointer"
+                cx, cy = float(plan.spatial.position[0]), float(plan.spatial.position[1])
+                self.active_anchor_bbox = VisualPlanner._clamp_bbox(cx, cy, 0.22, 0.20)
+
+    def update_plan(self, plan: VisualPlan, correlation_id: Optional[str] = None, scene_state=None) -> None:
         with self._lock:
             self.plan = plan
             if not plan:
@@ -311,18 +357,28 @@ class LiveState:
                                    "visual_id": plan.visual_id,
                                    "animation_type": getattr(plan.animation, "type", None) if plan.animation else None})
 
+            color_names = {
+                "red": (0, 0, 220), "blue": (220, 0, 0), "green": (0, 170, 0),
+                "yellow": (0, 220, 220), "black": (0, 0, 0), "white": (220, 220, 220),
+                "orange": (0, 140, 255), "purple": (160, 40, 160), "pink": (180, 150, 230),
+                "brown": (40, 80, 130), "gray": (128, 128, 128), "grey": (128, 128, 128),
+            }
+
             if plan.action == ActionType.REMOVE:
                 target_id = plan.visual_id or self.active_visual_id
                 if self.gen_engine and target_id:
                     self.gen_engine.remove_representation(target_id)
                 self.active_concept = None
                 self.active_visual_id = None
+                self.generation_error = None
+                self.active_anchor_target = None
+                self.active_anchor_bbox = None
 
             elif plan.action == ActionType.CREATE:
                 if self._is_valid_concept(plan.concept):
                     cleaned = plan.concept.strip()
-                    self.active_concept = cleaned
-                    self.active_visual_id = plan.visual_id
+                    self.generation_error = None
+                    failed_msg: Optional[str] = None
                     if self.gen_engine:
                         rep_type = plan.representation.type.value if plan.representation else None
                         req = GenerationRequest(
@@ -330,26 +386,47 @@ class LiveState:
                             visual_id=plan.visual_id,
                             representation_type=rep_type,
                         )
-                        self.gen_engine.request_generation(req)
-                        color_names = {
-                            "red": (0, 0, 220), "blue": (220, 0, 0), "green": (0, 170, 0),
-                            "yellow": (0, 220, 220), "black": (0, 0, 0), "white": (220, 220, 220),
-                            "orange": (0, 140, 255), "purple": (160, 40, 160), "pink": (180, 150, 230),
-                            "brown": (40, 80, 130), "gray": (128, 128, 128), "grey": (128, 128, 128),
-                        }
-                        for prop in (plan.semantic_state.properties if plan.semantic_state else []):
-                            name, _, value = prop.partition(":")
-                            if name.casefold() == "color" and value.casefold() in color_names:
-                                self.gen_engine.update_representation(
-                                    plan.visual_id, {"color": color_names[value.casefold()]}
-                                )
-                                break
+                        job = self.gen_engine.request_generation(req)
+                        job_status = getattr(getattr(job, "status", None), "value", getattr(job, "status", None))
+                        if job is not None and (job.status == JobState.FAILED or job_status == "failed"):
+                            failed_msg = (
+                                getattr(job, "error", None)
+                                or getattr(getattr(job, "result", None), "error_message", None)
+                                or f"Representation unavailable for '{cleaned}'."
+                            )
+
+                    if failed_msg is not None:
+                        self.generation_error = str(failed_msg)
+                        self.active_concept = cleaned
+                        self.active_visual_id = None
+                        self.active_anchor_target = None
+                        self.active_anchor_bbox = None
+                    else:
+                        self.active_concept = cleaned
+                        self.active_visual_id = plan.visual_id
+                        self._sync_anchor_state_locked(plan, scene_state=scene_state)
+                        if self.gen_engine and plan.visual_id:
+                            updates: dict = {}
+                            if plan.spatial is not None:
+                                if plan.spatial.scale is not None:
+                                    updates["scale"] = plan.spatial.scale
+                                if plan.spatial.position is not None:
+                                    updates["position"] = plan.spatial.position
+                            for prop in (plan.semantic_state.properties if plan.semantic_state else []):
+                                name, _, value = prop.partition(":")
+                                if name.casefold() == "color" and value.casefold() in color_names:
+                                    updates["color"] = color_names[value.casefold()]
+                                    break
+                            if updates:
+                                self.gen_engine.update_representation(plan.visual_id, updates)
 
             elif plan.action == ActionType.MOVE:
                 # Spatial placement comes from the fused vision/spatial plan. Reuse its model.
+                self.generation_error = None
                 target_id = plan.visual_id or self.active_visual_id
                 if target_id:
                     self.active_visual_id = target_id
+                self._sync_anchor_state_locked(plan, scene_state=scene_state)
                 if self.gen_engine and target_id and plan.spatial:
                     self.gen_engine.update_representation(target_id, {
                         "scale": plan.spatial.scale,
@@ -359,17 +436,13 @@ class LiveState:
                     self.active_concept = plan.concept.strip()
 
             elif plan.action == ActionType.UPDATE:
+                self.generation_error = None
                 target_id = plan.visual_id or self.active_visual_id
+                self._sync_anchor_state_locked(plan, scene_state=scene_state)
                 if self.gen_engine and target_id:
                     scale = plan.spatial.scale if plan.spatial else None
                     pos = plan.spatial.position if plan.spatial else None
                     updates = {"scale": scale, "position": pos}
-                    color_names = {
-                        "red": (0, 0, 220), "blue": (220, 0, 0), "green": (0, 170, 0),
-                        "yellow": (0, 220, 220), "black": (0, 0, 0), "white": (220, 220, 220),
-                        "orange": (0, 140, 255), "purple": (160, 40, 160), "pink": (180, 150, 230),
-                        "brown": (40, 80, 130), "gray": (128, 128, 128), "grey": (128, 128, 128),
-                    }
                     for prop in (plan.semantic_state.properties if plan.semantic_state else []):
                         name, _, value = prop.partition(":")
                         if name.casefold() == "color" and value.casefold() in color_names:
@@ -380,6 +453,7 @@ class LiveState:
 
             elif plan.action == ActionType.ANIMATE:
                 # ANIMATE preserves visual identity and active representation without re-creating
+                self.generation_error = None
                 if plan.visual_id:
                     self.active_visual_id = plan.visual_id
                 if self._is_valid_concept(plan.concept):
@@ -810,6 +884,8 @@ def _draw_visual_opportunity(
     scene_state,
     concept_label: Optional[str] = None,
     asset_store: Optional[ConceptAssetStore] = None,
+    anchor_target: Optional[str] = None,
+    anchor_bbox: Optional[tuple] = None,
 ) -> None:
     """
     Renders the active visual opportunity:
@@ -820,9 +896,30 @@ def _draw_visual_opportunity(
     opp = getattr(scene_state, "visual_opportunity", None) if scene_state else None
     has_opp = opp is not None and getattr(opp, "available", False)
 
-    # Target bounding box: use detected opportunity bbox, or fallback to center viewport if concept is active
-    if has_opp:
+    # Target bounding box: spoken anchor overrides generic fallback; hand/pointer track live vision
+    if anchor_target in ("desk", "head", "person"):
+        _atype, _center, target_bbox, _pmode = VisualPlanner.resolve_anchor_position(
+            anchor_target,
+            scene_state=scene_state,
+        )
+        if scene_state is None and anchor_bbox is not None:
+            target_bbox = anchor_bbox
+    elif anchor_target == "pointer":
+        opp_type_val = getattr(getattr(opp, "type", None), "value", getattr(opp, "type", None)) if has_opp else None
+        if has_opp and opp_type_val == "pointing_target":
+            target_bbox = opp.bbox
+        elif anchor_bbox is not None:
+            target_bbox = anchor_bbox
+        elif has_opp:
+            target_bbox = opp.bbox
+        elif concept_label:
+            target_bbox = (0.28, 0.18, 0.72, 0.78)
+        else:
+            return
+    elif has_opp:
         target_bbox = opp.bbox
+    elif anchor_bbox is not None and concept_label:
+        target_bbox = anchor_bbox
     elif concept_label:
         target_bbox = (0.28, 0.18, 0.72, 0.78)
     else:
@@ -907,7 +1004,16 @@ def _draw_visual_opportunity(
                          visual_id=visual_id, concept=active_concept or "", frame_id=frame_id)
 
 
-def _draw_integration_hud(frame, transcript, is_partial, intent, intent_conf, entities, plan) -> None:
+def _draw_integration_hud(
+    frame,
+    transcript,
+    is_partial,
+    intent,
+    intent_conf,
+    entities,
+    plan,
+    generation_error: Optional[str] = None,
+) -> None:
     """
     Right-side HUD panel:
         NLP: transcript / intent / entities
@@ -923,6 +1029,7 @@ def _draw_integration_hud(frame, transcript, is_partial, intent, intent_conf, en
     # Count lines
     transcript_lines = _wrap(transcript or "— (listening…)", 38)[:3]
     entity_lines     = min(len(entities), 3)
+    error_lines      = _wrap("Error: " + generation_error, 38)[:2] if generation_error else []
     n_lines = (
         1               # NLP header
         + len(transcript_lines)
@@ -931,6 +1038,7 @@ def _draw_integration_hud(frame, transcript, is_partial, intent, intent_conf, en
         + 1             # spacer
         + 1             # MULTIMODAL header
         + 6             # action/concept/visual_id/anchor/conf/reason
+        + len(error_lines)
     )
     panel_h = n_lines * line_h + 16
 
@@ -1011,6 +1119,11 @@ def _draw_integration_hud(frame, transcript, is_partial, intent, intent_conf, en
 
     reason = (plan.reason or "")[:40]
     _shadow_text(frame, "Reason: %s" % reason, x, y, _C_NONE, scale=_FS_SMALL)
+    if generation_error:
+        y += line_h
+        for line in _wrap("Error: " + generation_error, 38)[:2]:
+            _shadow_text(frame, line, x, y, (80, 100, 255), scale=_FS_SMALL)
+            y += line_h
 
 
 def _wrap(text: str, width: int) -> list:
@@ -1070,13 +1183,52 @@ def run(
     live_state = LiveState(diagnostic_sink=trace.record)
     print("[LATENCY] Writing monotonic stage records to %s" % trace.path)
 
+    perc_lock = threading.Lock()
+    pipeline_op_lock = threading.Lock()
+    perc_event = threading.Event()
+    latest_perc_frame: list = [None]
+    shared_scene: list = [None]
+
     def _on_plan_emitted(plan):
         if plan.visual_id:
             trace._render_correlation_by_visual[plan.visual_id] = trace.current_id
         trace.record("visualplan_emitted", request_id=getattr(plan, "event_id", None),
                      action=getattr(getattr(plan, "action", None), "value", None),
                      concept=getattr(plan, "concept", None), visual_id=getattr(plan, "visual_id", None))
-        live_state.update_plan(plan, correlation_id=trace.current_id)
+        with perc_lock:
+            cur_scene = shared_scene[0]
+        live_state.update_plan(plan, correlation_id=trace.current_id, scene_state=cur_scene)
+
+        if pipeline is not None and hasattr(pipeline, "opportunity_detector"):
+            with live_state._lock:
+                failed_create = plan.action == ActionType.CREATE and bool(live_state.generation_error)
+            if failed_create:
+                return
+            anchor_target = live_state._extract_anchor_target(plan)
+            preserve_anchor = bool(
+                plan.action == ActionType.MOVE
+                and plan.spatial is not None
+                and (plan.spatial.anchored or anchor_target is not None)
+                and anchor_target != "auto"
+            )
+            with pipeline_op_lock:
+                det = pipeline.opportunity_detector
+                if plan.action == ActionType.REMOVE or anchor_target == "auto":
+                    det.set_placement_mode("FREE_SPACE")
+                    det.reset_placement()
+                elif anchor_target == "hand" or (
+                    plan.spatial is not None and plan.spatial.anchor_type == AnchorType.HAND
+                ):
+                    det.set_placement_mode("ON_HAND")
+                elif anchor_target in ("desk", "head", "person"):
+                    det.set_placement_mode("FREE_SPACE")
+                elif anchor_target == "pointer" or (
+                    plan.spatial is not None and plan.spatial.anchor_type == AnchorType.POINTING
+                ):
+                    det.set_placement_mode("FREE_SPACE")
+                elif plan.action == ActionType.MOVE and not preserve_anchor:
+                    det.set_placement_mode("FREE_SPACE")
+                    det.reset_placement()
 
     _draw_visual_opportunity._trace = trace
     runtime = MultimodalRuntime(on_plan_emitted=_on_plan_emitted)
@@ -1103,11 +1255,6 @@ def run(
     print("=" * 60)
 
     # ── 4b. Background async perception worker (decouples display FPS from YOLO/MediaPipe) ──
-    perc_lock = threading.Lock()
-    perc_event = threading.Event()
-    latest_perc_frame: list = [None]
-    shared_scene: list = [None]
-
     def _perception_worker() -> None:
         while not stop_event.is_set():
             if not perc_event.wait(timeout=0.05):
@@ -1122,12 +1269,14 @@ def run(
                 continue
             try:
                 vision_started_ns = time.perf_counter_ns()
-                result, *_ = pipeline.process(pf)
+                with pipeline_op_lock:
+                    result, *_ = pipeline.process(pf)
                 trace.record("vision_frame_complete", started_ns=vision_started_ns,
                              frame_id=pf.frame_id)
                 with perc_lock:
                     shared_scene[0] = result
                 if result is not None:
+                    VisualPlanner.register_scene_state(result)
                     runtime.process_vision_update(result)
             except Exception as exc:
                 logger.warning("Perception error: %s", exc)
@@ -1179,6 +1328,10 @@ def run(
 
             # Snapshot state (including active concept)
             transcript, is_partial, intent, intent_conf, entities, plan, active_concept = live_state.snapshot()
+            with live_state._lock:
+                gen_error = live_state.generation_error
+                active_anchor_target = live_state.active_anchor_target
+                active_anchor_bbox = live_state.active_anchor_bbox
             _draw_visual_opportunity._frame_id = frame_data.frame_id
             _draw_visual_opportunity._active_visual_id = plan.visual_id if plan else None
 
@@ -1190,6 +1343,8 @@ def run(
                     last_scene,
                     concept_label=active_concept,
                     asset_store=_ASSET_STORE,
+                    anchor_target=active_anchor_target,
+                    anchor_bbox=active_anchor_bbox,
                 )
             except Exception as exc:
                 logger.warning("Visual opportunity draw error: %s", exc)
@@ -1202,9 +1357,19 @@ def run(
                         transcript, is_partial,
                         intent, intent_conf,
                         entities, plan,
+                        generation_error=gen_error,
                     )
                 except Exception as exc:
                     logger.warning("HUD draw error: %s", exc)
+            elif gen_error:
+                _shadow_text(
+                    frame_data.image,
+                    f"Unavailable: {gen_error[:72]}",
+                    12,
+                    28,
+                    (80, 100, 255),
+                    scale=_FS_SMALL,
+                )
 
             try:
                 cv2.imshow(_WINDOW, frame_data.image)

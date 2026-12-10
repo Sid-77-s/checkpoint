@@ -105,5 +105,10 @@ DEFAULT_WHISPER_PROMPT = os.environ.get(
     ),
 )
 
+WHISPER_NO_SPEECH_MAX_PROB = float(os.environ.get("WHISPER_NO_SPEECH_MAX_PROB", "0.60"))
+WHISPER_MIN_AVG_LOGPROB = float(os.environ.get("WHISPER_MIN_AVG_LOGPROB", "-0.95"))
+WHISPER_MAX_COMPRESSION_RATIO = float(os.environ.get("WHISPER_MAX_COMPRESSION_RATIO", "2.2"))
+WHISPER_MAX_UTTERANCE_SECONDS = float(os.environ.get("WHISPER_MAX_UTTERANCE_SECONDS", "12.0"))
+
 os.makedirs(RUNTIME_OUTPUTS_DIR, exist_ok=True)
 os.makedirs(SANDBOX_OUTPUTS_DIR, exist_ok=True)

@@ -19,4 +19,13 @@ Thumbs.db
 .env
 # Logs
 *.log
+.cloudflared_tunnel*.log
+# Wrangler & Cloudflare runtime config
+.wrangler/
+frontend/dist/runtime-config.json
+# Runtime outputs & debug artifacts
+magic_mirror_nlp/nlp/runtime_outputs/nlp_state_latest.json
+magic_mirror_nlp/nlp/sandbox/runtime_outputs/nlp_state_latest.json
+assets/photopoldenam.png
+assets/proc_photopoldenam.png
 

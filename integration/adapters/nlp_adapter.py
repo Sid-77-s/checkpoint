@@ -23,51 +23,66 @@ class NlpAdapter:
             data = json.loads(raw_json_str)
             
             speaker_activities = []
-            for act in data.get("speaker_activity", []):
+            for act in data.get("speaker_activity", []) or []:
+                if not isinstance(act, dict):
+                    continue
                 try:
+                    intent_raw = act.get("intent") or "casual"
+                    conf_raw = act.get("confidence", 0.5)
+                    confidence = 0.5 if conf_raw is None else float(conf_raw)
                     speaker_activities.append(SpeakerActivity(
-                        intent=NlpIntent(act["intent"]),
-                        confidence=act["confidence"]
+                        intent=NlpIntent(intent_raw),
+                        confidence=confidence
                     ))
-                except ValueError:
-                    # Fallback if unknown intent
+                except (ValueError, TypeError):
+                    # Fallback if unknown intent or invalid confidence
                     pass
 
             entities = []
-            semantic_graph = data.get("semantic_graph", {})
-            for ent in semantic_graph.get("entities", []):
+            semantic_graph = data.get("semantic_graph") or {}
+            if not isinstance(semantic_graph, dict):
+                semantic_graph = {}
+            for ent in semantic_graph.get("entities", []) or []:
+                if not isinstance(ent, dict):
+                    continue
                 entities.append(Entity(
-                    id=ent.get("id", ""),
-                    name=ent.get("name", ""),
-                    class_name=ent.get("class", ""),
+                    id=str(ent.get("id") or ""),
+                    name=str(ent.get("name") or ""),
+                    class_name=str(ent.get("class") or "object"),
                     reference=ent.get("reference"),
-                    status=ent.get("status", "")
+                    status=str(ent.get("status") or "new_explicit"),
                 ))
-            
+
             relationships = []
-            for rel in semantic_graph.get("relationships", []):
+            for rel in semantic_graph.get("relationships", []) or []:
+                if not isinstance(rel, dict):
+                    continue
+                conf_val = rel.get("confidence", 1.0)
                 relationships.append(SemanticRelationship(
-                    subject=rel.get("subject", ""),
-                    predicate=rel.get("predicate", ""),
-                    object=rel.get("object", ""),
-                    type=rel.get("type", ""),
-                    confidence=rel.get("confidence", 1.0)
+                    subject=str(rel.get("subject") or ""),
+                    predicate=str(rel.get("predicate") or ""),
+                    object=str(rel.get("object") or ""),
+                    type=str(rel.get("type") or "composition"),
+                    confidence=1.0 if conf_val is None else float(conf_val),
                 ))
 
             coref_resolutions = []
-            for coref in data.get("coreference_resolutions", []):
+            for coref in data.get("coreference_resolutions", []) or []:
+                if not isinstance(coref, dict):
+                    continue
                 coref_resolutions.append(CoreferenceResolution(
-                    text_reference=coref.get("text_reference", ""),
-                    resolved_entity=coref.get("resolved_entity", "")
+                    text_reference=str(coref.get("text_reference") or ""),
+                    resolved_entity=str(coref.get("resolved_entity") or ""),
                 ))
 
-            expl_state_raw = data.get("explanation_state", {})
+            expl_state_raw = data.get("explanation_state")
             explanation_state = None
-            if expl_state_raw:
+            if isinstance(expl_state_raw, dict) and expl_state_raw:
+                recent = expl_state_raw.get("recent_entities") or []
                 explanation_state = ExplanationState(
-                    current_topic=expl_state_raw.get("current_topic", ""),
-                    active_concept=expl_state_raw.get("active_concept", ""),
-                    recent_entities=expl_state_raw.get("recent_entities", [])
+                    current_topic=str(expl_state_raw.get("current_topic") or ""),
+                    active_concept=str(expl_state_raw.get("active_concept") or ""),
+                    recent_entities=[str(x) for x in recent if x is not None],
                 )
 
             return NormalizedNlpEvent(

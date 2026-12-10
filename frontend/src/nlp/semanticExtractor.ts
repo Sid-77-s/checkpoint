@@ -41,6 +41,61 @@ const PROCEDURAL_CANONICAL: Record<string, string> = {
   heart: 'human heart',
 };
 
+const SPEECH_SYNONYM_MAP: Record<string, string> = {
+  puppy: 'dog',
+  doggy: 'dog',
+  hound: 'dog',
+  kitty: 'cat',
+  kitten: 'cat',
+  feline: 'cat',
+  globe: 'earth',
+  world: 'earth',
+  planet: 'saturn',
+  spaceship: 'rocket',
+  spacecraft: 'rocket',
+  starship: 'rocket',
+  dino: 'dinosaur',
+  trex: 'tyrannosaurus',
+  't rex': 'tyrannosaurus',
+  chopper: 'helicopter',
+  plane: 'airplane',
+  jet: 'airplane',
+  aeroplane: 'airplane',
+  bike: 'bicycle',
+  motorbike: 'motorcycle',
+  cycle: 'bicycle',
+  skull: 'human skull',
+  galaxy: 'solar system',
+  universe: 'solar system',
+  cup: 'coffee mug',
+  mug: 'coffee mug',
+  bottle: 'water bottle',
+  ball: 'soccer ball',
+  football: 'soccer ball',
+  guitar: 'acoustic guitar',
+  piano: 'grand piano',
+  tree: 'oak tree',
+  flower: 'sunflower',
+  shoe: 'sneaker',
+  watch: 'wristwatch',
+  phone: 'smartphone',
+  mobile: 'smartphone',
+  laptop: 'laptop computer',
+  computer: 'laptop computer',
+  chair: 'wooden chair',
+  table: 'wooden table',
+  lamp: 'desk lamp',
+  sword: 'medieval sword',
+  shield: 'knight shield',
+  crown: 'royal crown',
+  diamond: 'cut diamond',
+  gem: 'cut diamond',
+  fruit: 'apple',
+  orb: 'steel ball',
+  gyro: 'steel ball',
+  jojo: 'steel ball',
+};
+
 const COLORS = new Set<string>([
   'red',
   'blue',
@@ -54,6 +109,61 @@ const COLORS = new Set<string>([
   'brown',
   'gray',
   'grey',
+]);
+
+const TOKEN_STOP_WORDS = new Set<string>([
+  'the',
+  'and',
+  'for',
+  'with',
+  'from',
+  'this',
+  'that',
+  'these',
+  'those',
+  'into',
+  'onto',
+  'your',
+  'our',
+  'are',
+  'was',
+  'were',
+  'has',
+  'have',
+  'had',
+  'can',
+  'could',
+  'would',
+  'will',
+  'what',
+  'which',
+  'who',
+  'how',
+  'why',
+  'when',
+  'where',
+  'about',
+  'show',
+  'make',
+  'turn',
+  'move',
+  'put',
+  'pause',
+  'resume',
+  'stop',
+  'animation',
+  'animating',
+  'one',
+  'fast',
+  'big',
+  'free',
+  'test',
+  'just',
+  'not',
+  'now',
+  'out',
+  'yes',
+  'yeah',
 ]);
 
 const SPATIAL_PATTERNS: Array<{ re: RegExp; anchor: 'hand' | 'head' | 'desk' | 'person' }> = [
@@ -77,7 +187,7 @@ const VISUAL_IMPERATIVE_RE =
   /\b(?:show|visualize|display|render|imagine|create|generate|spawn|summon|build|draw|make|explain|demonstrate|animate|spin|rotate|orbit|bounce|move|put|remove|delete|hide|structure of|pull up|give me)\b/i;
 
 const UNRESOLVED_FOLLOWUP_RE =
-  /^(?:(?:now|please|okay|ok|hey|well|so|just|can you|could you|would you)\s+)*(?:(?:move|put|make|turn|color|change|update|remove|delete|hide|animate|spin|rotate|bounce|orbit|fall|hover|pulse|swing|shake|flip|pause|resume|stop)\s+(?:it|this|that)\b|(?:pause|resume|stop)(?:\s+the)?\s+(?:animation|animating)\b)/i;
+  /^(?:(?:now|please|okay|ok|hey|well|so|just|alright|let's|lets|can you|could you|would you)(?:[,.:!?]+)?\s+)*(?:(?:move|put|make|turn|color|change|update|remove|delete|hide|animate|spin|rotate|bounce|orbit|fall|hover|pulse|swing|shake|flip|pause|resume|stop)\s+(?:it|this|that)\b|(?:pause|resume|stop)(?:\s+(?:the\s+)?(?:animation|animating))?[.!?\s]*$)/i;
 
 function normalizeKey(value: string): string {
   return value
@@ -133,7 +243,7 @@ export class SemanticExtractor {
         [normName, ...(entry.aliases ?? []).map(normalizeKey)]
           .join(' ')
           .split(' ')
-          .filter((t) => t.length >= 2)
+          .filter((t) => t.length >= 2 && !COLORS.has(t) && !TOKEN_STOP_WORDS.has(t))
       );
       for (const tok of tokens) {
         const list = this.tokenIndex.get(tok) ?? [];
@@ -281,6 +391,8 @@ export class SemanticExtractor {
       );
       if (clean) {
         expanded.push(clean);
+        const syn = SPEECH_SYNONYM_MAP[clean] ?? SPEECH_SYNONYM_MAP[singularize(clean)];
+        if (syn) expanded.push(syn);
       }
       const normRaw = normalizeKey(raw);
       if (normRaw && normRaw !== clean) {
@@ -332,13 +444,23 @@ export class SemanticExtractor {
         if (singHit) {
           return { concept: singHit.name.toLowerCase(), entry: singHit };
         }
+        const synPhrase = SPEECH_SYNONYM_MAP[phrase] ?? SPEECH_SYNONYM_MAP[singularPhrase];
+        if (synPhrase) {
+          const synHit = this.exactIndex.get(synPhrase) ?? this.aliasIndex.get(synPhrase);
+          if (synHit) {
+            return { concept: synHit.name.toLowerCase(), entry: synHit };
+          }
+          if (PROCEDURAL_CONCEPTS.includes(synPhrase as (typeof PROCEDURAL_CONCEPTS)[number])) {
+            return { concept: synPhrase };
+          }
+        }
       }
     }
 
     // 5. Token score fallback against catalog
     const meaningfulTokens = allWords
       .map(singularize)
-      .filter((w) => w.length >= 3 && !COLORS.has(w));
+      .filter((w) => w.length >= 3 && !COLORS.has(w) && !TOKEN_STOP_WORDS.has(w));
     if (meaningfulTokens.length > 0 && this.catalog.length > 0) {
       const scores = new Map<CatalogModelEntry, number>();
       for (const tok of meaningfulTokens) {

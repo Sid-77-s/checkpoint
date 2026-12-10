@@ -1,3 +1,8 @@
+import {
+  isCrossOriginBackend,
+  normalizeBackendOrigin,
+  resolveApiUrl,
+} from '../api/backendConfig.js';
 import type {
   BackendHardwareState,
   BackendVisionState,
@@ -5,6 +10,7 @@ import type {
 } from '../types/mirror.js';
 
 export type MirrorAnchorMode = 'auto' | 'hand' | 'pointing' | 'desk';
+export type MirrorStreamState = 'idle' | 'connecting' | 'streaming' | 'paused';
 
 export interface MirrorFeedStatus {
   webcamActive: boolean;
@@ -14,6 +20,7 @@ export interface MirrorFeedStatus {
 }
 
 export interface MirrorFeedCallbacks {
+  baseUrl?: string;
   onPointSelect?: (nx: number, ny: number) => void;
   onStatusChange?: (status: MirrorFeedStatus) => void;
 }
@@ -30,15 +37,19 @@ export function formatConceptBadgeText(concept: string): string {
 export class MirrorFeed {
   private container: HTMLElement;
   readonly img: HTMLImageElement;
+  private opportunityBoxEl: HTMLDivElement;
   private opportunityBadgeEl: HTMLDivElement;
   private pausedOverlayEl: HTMLDivElement;
 
+  private baseUrl: string;
+  private streamState: MirrorStreamState = 'idle';
   private webcamActive = false;
   private hasSeenHardware = false;
   private statusLabel = 'Connecting to Mirror…';
   private anchorMode: MirrorAnchorMode = 'auto';
   private pointingSpot: [number, number] = [0.68, 0.44];
   private activeConcept: string | null = null;
+  private latestVision: BackendVisionState | null = null;
   private theme: MirrorTheme = 'daylight';
   private callbacks: MirrorFeedCallbacks;
 
@@ -51,9 +62,12 @@ export class MirrorFeed {
   private readonly handleImgLoad = () => {
     this.reconnectDelayMs = 500;
     this.clearReconnectTimer();
+    this.streamState = this.hasSeenHardware && !this.webcamActive ? 'paused' : 'streaming';
+    this.updateOpportunityBox();
   };
   private readonly handleImgError = () => {
     if (this.disposed) return;
+    this.streamState = this.hasSeenHardware && !this.webcamActive ? 'paused' : 'idle';
     this.scheduleReconnect();
   };
   private readonly handlePointerDown = (ev: PointerEvent) => {
@@ -79,16 +93,17 @@ export class MirrorFeed {
   constructor(container: HTMLElement, callbacks: MirrorFeedCallbacks = {}) {
     this.container = container;
     this.callbacks = callbacks;
+    this.baseUrl = normalizeBackendOrigin(callbacks.baseUrl) ?? '';
 
     this.img = document.createElement('img');
     this.img.className = 'mirror-feed-stream';
     this.img.alt = 'Live Magic Mirror Camera Feed';
     this.img.draggable = false;
-    this.img.src = '/api/video/stream';
     this.img.addEventListener('load', this.handleImgLoad);
     this.img.addEventListener('error', this.handleImgError);
     this.img.addEventListener('pointerdown', this.handlePointerDown);
     this.img.addEventListener('pointerup', this.handlePointerUp);
+    this.assignStreamSrc(resolveApiUrl('/api/video/stream', this.baseUrl));
 
     this.pausedOverlayEl = document.createElement('div');
     this.pausedOverlayEl.className = 'mirror-paused-overlay is-hidden';
@@ -100,15 +115,26 @@ export class MirrorFeed {
       </div>
     `;
 
+    this.opportunityBoxEl = document.createElement('div');
+    this.opportunityBoxEl.className = 'opportunity-box is-hidden';
+
     this.opportunityBadgeEl = document.createElement('div');
     this.opportunityBadgeEl.className = 'opportunity-badge is-hidden';
     this.opportunityBadgeEl.setAttribute('data-testid', 'opportunity-badge');
 
     this.container.appendChild(this.img);
     this.container.appendChild(this.pausedOverlayEl);
+    this.container.appendChild(this.opportunityBoxEl);
     this.container.appendChild(this.opportunityBadgeEl);
 
     this.emitStatus();
+  }
+
+  getStreamState(): MirrorStreamState {
+    if (this.img.naturalWidth > 0 && this.streamState === 'connecting') {
+      this.streamState = 'streaming';
+    }
+    return this.streamState;
   }
 
   setTheme(theme: MirrorTheme): void {
@@ -143,12 +169,14 @@ export class MirrorFeed {
       this.opportunityBadgeEl.textContent = '';
       this.opportunityBadgeEl.classList.add('is-hidden');
     }
+    this.updateOpportunityBox();
   }
 
   updateFromBackend(vision?: BackendVisionState, hardware?: BackendHardwareState): void {
     let changed = false;
 
     if (vision) {
+      this.latestVision = vision;
       if (vision.anchor_mode && vision.anchor_mode !== this.anchorMode) {
         this.anchorMode = vision.anchor_mode;
         changed = true;
@@ -164,6 +192,7 @@ export class MirrorFeed {
           changed = true;
         }
       }
+      this.updateOpportunityBox();
     }
 
     if (hardware) {
@@ -178,7 +207,9 @@ export class MirrorFeed {
         changed = true;
       }
       this.pausedOverlayEl.classList.toggle('is-hidden', nextActive);
-      if (!wasActive && nextActive && !isInitialHardware) {
+      if (!nextActive) {
+        this.streamState = 'paused';
+      } else if (!wasActive && nextActive && !isInitialHardware) {
         this.reconnectStream();
       } else if (nextActive) {
         this.ensureStreaming();
@@ -192,20 +223,25 @@ export class MirrorFeed {
 
   ensureStreaming(): void {
     if (this.disposed || !this.webcamActive) return;
-    if (this.img.naturalWidth === 0) {
-      this.reconnectStream();
+    if (this.img.naturalWidth > 0) {
+      this.streamState = 'streaming';
+      return;
     }
+    if (this.streamState === 'connecting' || this.reconnectTimer !== null) {
+      return;
+    }
+    this.reconnectStream();
   }
 
   reconnectStream(): void {
     if (this.disposed) return;
     this.clearReconnectTimer();
     this.reconnectDelayMs = 500;
-    this.img.src = `/api/video/stream?t=${Date.now()}`;
+    this.assignStreamSrc(resolveApiUrl(`/api/video/stream?t=${Date.now()}`, this.baseUrl));
   }
 
   resize(): void {
-    // Responsive CSS handles <img> sizing inside .mirror-stage
+    this.updateOpportunityBox();
   }
 
   async drawCompositeTo(
@@ -244,7 +280,7 @@ export class MirrorFeed {
     }
 
     try {
-      const res = await fetch(`/api/video/frame.jpg?t=${Date.now()}`, {
+      const res = await fetch(resolveApiUrl(`/api/video/frame.jpg?t=${Date.now()}`, this.baseUrl), {
         method: 'GET',
         cache: 'no-store',
       });
@@ -295,6 +331,7 @@ export class MirrorFeed {
 
   destroy(): void {
     this.disposed = true;
+    this.streamState = 'idle';
     this.clearReconnectTimer();
     this.img.removeEventListener('load', this.handleImgLoad);
     this.img.removeEventListener('error', this.handleImgError);
@@ -303,12 +340,42 @@ export class MirrorFeed {
     this.img.src = '';
     this.img.remove();
     this.pausedOverlayEl.remove();
+    this.opportunityBoxEl.remove();
     this.opportunityBadgeEl.remove();
   }
 
-  private mapClientToNormalized(clientX: number, clientY: number): [number, number] | null {
+  private assignStreamSrc(url: string): void {
+    if (isCrossOriginBackend(this.baseUrl)) {
+      this.img.crossOrigin = 'anonymous';
+    } else if (typeof this.img.removeAttribute === 'function') {
+      this.img.removeAttribute('crossorigin');
+    } else {
+      this.img.crossOrigin = null;
+    }
+    this.streamState = 'connecting';
+    this.img.src = url;
+  }
+
+  private getRenderedImageBounds(): {
+    imgLeft: number;
+    imgTop: number;
+    stageOffsetLeft: number;
+    stageOffsetTop: number;
+    drawnW: number;
+    drawnH: number;
+    offsetX: number;
+    offsetY: number;
+  } | null {
+    if (typeof this.img.getBoundingClientRect !== 'function') {
+      return null;
+    }
     const rect = this.img.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return null;
+
+    const stageRect =
+      typeof this.container.getBoundingClientRect === 'function'
+        ? this.container.getBoundingClientRect()
+        : rect;
 
     const natW = this.img.naturalWidth > 0 ? this.img.naturalWidth : rect.width;
     const natH = this.img.naturalHeight > 0 ? this.img.naturalHeight : rect.height;
@@ -337,8 +404,55 @@ export class MirrorFeed {
       offsetY = (rect.height - drawnH) / 2;
     }
 
-    const rawNx = (clientX - rect.left - offsetX) / Math.max(1, drawnW);
-    const rawNy = (clientY - rect.top - offsetY) / Math.max(1, drawnH);
+    return {
+      imgLeft: rect.left,
+      imgTop: rect.top,
+      stageOffsetLeft: rect.left - stageRect.left + offsetX,
+      stageOffsetTop: rect.top - stageRect.top + offsetY,
+      drawnW,
+      drawnH,
+      offsetX,
+      offsetY,
+    };
+  }
+
+  private updateOpportunityBox(): void {
+    const opp = this.latestVision?.visual_opportunity;
+    if (!this.activeConcept || !opp?.available || !opp.bbox || opp.bbox.length !== 4) {
+      this.opportunityBoxEl.classList.add('is-hidden');
+      return;
+    }
+
+    const bounds = this.getRenderedImageBounds();
+    if (!bounds) {
+      this.opportunityBoxEl.classList.add('is-hidden');
+      return;
+    }
+
+    const [rawX1, rawY1, rawX2, rawY2] = opp.bbox;
+    const x1 = Math.max(0, Math.min(1, rawX1));
+    const y1 = Math.max(0, Math.min(1, rawY1));
+    const x2 = Math.max(x1, Math.min(1, rawX2));
+    const y2 = Math.max(y1, Math.min(1, rawY2));
+
+    const left = Math.round(bounds.stageOffsetLeft + x1 * bounds.drawnW);
+    const top = Math.round(bounds.stageOffsetTop + y1 * bounds.drawnH);
+    const width = Math.max(24, Math.round((x2 - x1) * bounds.drawnW));
+    const height = Math.max(24, Math.round((y2 - y1) * bounds.drawnH));
+
+    this.opportunityBoxEl.style.left = `${left}px`;
+    this.opportunityBoxEl.style.top = `${top}px`;
+    this.opportunityBoxEl.style.width = `${width}px`;
+    this.opportunityBoxEl.style.height = `${height}px`;
+    this.opportunityBoxEl.classList.remove('is-hidden');
+  }
+
+  private mapClientToNormalized(clientX: number, clientY: number): [number, number] | null {
+    const bounds = this.getRenderedImageBounds();
+    if (!bounds) return null;
+
+    const rawNx = (clientX - bounds.imgLeft - bounds.offsetX) / Math.max(1, bounds.drawnW);
+    const rawNy = (clientY - bounds.imgTop - bounds.offsetY) / Math.max(1, bounds.drawnH);
     const nx = Number(Math.max(0.05, Math.min(0.95, rawNx)).toFixed(3));
     const ny = Number(Math.max(0.05, Math.min(0.95, rawNy)).toFixed(3));
     return [nx, ny];
@@ -351,7 +465,7 @@ export class MirrorFeed {
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
       if (!this.disposed) {
-        this.img.src = `/api/video/stream?t=${Date.now()}`;
+        this.assignStreamSrc(resolveApiUrl(`/api/video/stream?t=${Date.now()}`, this.baseUrl));
       }
     }, delay);
   }

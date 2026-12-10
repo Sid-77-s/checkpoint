@@ -6,13 +6,24 @@ import numpy as np
 from sandbox.config import DEFAULT_MIC_DEVICE_INDEX
 
 class MicrophoneInput:
-    def __init__(self, sample_rate=16000, chunk_size=1024, device_index=DEFAULT_MIC_DEVICE_INDEX):
+    def __init__(self, sample_rate=16000, chunk_size=1024, device_index=DEFAULT_MIC_DEVICE_INDEX, max_queue_size=48):
         self.sample_rate = sample_rate
         self.chunk_size = chunk_size
         self.device_index = device_index
-        self.audio_queue = queue.Queue()
+        self.audio_queue = queue.Queue(maxsize=max_queue_size)
         self.is_listening = False
         self.stream = None
+
+    def drain_queue(self) -> int:
+        """Drop all queued audio frames and return how many were discarded."""
+        dropped = 0
+        while True:
+            try:
+                self.audio_queue.get_nowait()
+                dropped += 1
+            except queue.Empty:
+                break
+        return dropped
 
     def record_chunk(self, duration: float = 4.0) -> np.ndarray:
         """Synchronously records a single chunk of audio from the configured microphone device."""
@@ -38,7 +49,16 @@ class MicrophoneInput:
             if status:
                 print(f"Microphone status: {status}")
             int16_data = (indata[:, 0] * 32767).astype(np.int16)
-            self.audio_queue.put((int16_data.tobytes(), time_info.inputBufferAdcTime))
+            payload = (int16_data.tobytes(), time_info.inputBufferAdcTime)
+            if self.audio_queue.full():
+                try:
+                    self.audio_queue.get_nowait()
+                except queue.Empty:
+                    pass
+            try:
+                self.audio_queue.put_nowait(payload)
+            except queue.Full:
+                pass
 
         self.stream = sd.InputStream(
             samplerate=self.sample_rate,

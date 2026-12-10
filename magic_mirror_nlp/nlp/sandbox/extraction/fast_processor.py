@@ -26,7 +26,7 @@ _STEEL_BALL_CONTROL_ALIASES = frozenset({
     "gyro", "gyro zeppeli", "jojo", "jo jo", "j-o", "joe joe",
 })
 _TRIGGER_LEAD_PREFIX = re.compile(
-    r"^(?:hey|show me|activate|summon|spawn|start|spin|create|draw|make)\s+",
+    r"^(?:hey|imagine|show me|activate|summon|spawn|start|spin|create|generate|draw|make)\s+",
     re.IGNORECASE,
 )
 
@@ -56,7 +56,7 @@ def match_steel_ball_trigger(text: str) -> tuple[str, str] | None:
 
 
 _FILLER_PREFIX_RE = re.compile(
-    r"^(?:(?:now|please|okay|ok|hey|well|so|just|alright|let's|lets|can you|could you|would you)\s+)+",
+    r"^(?:(?:now|please|okay|ok|hey|well|so|just|alright|let's|lets|can you|could you|would you)(?:[,.:!?]+)?\s+)+",
     re.IGNORECASE,
 )
 _QUESTION_PREFIX_RE = re.compile(r"^(?:can you|could you|would you)\b", re.IGNORECASE)
@@ -69,27 +69,28 @@ _FOLLOWUP_DISALLOWED_RE = re.compile(
     re.IGNORECASE,
 )
 _FAST_COMMAND = re.compile(
-    r"^(?:(show me|visualize|display|render|bring up|give me|create|draw|make|show)|(?P<action>update|change|move|put|animate|remove|delete|hide))\s+"
-    r"(?:(?:a|an|the)\s+)?(?P<body>.+?)[.!]?$", re.IGNORECASE
+    r"^(?:(imagine|show me|visualize|display|render|bring up|give me|create|summon|generate|draw|make|show)|(?P<action>update|change|move|put|place|animate|remove|delete|hide))\s+"
+    r"(?:(?:a|an|the)\s+)?(?P<body>.+?)[.!?]?$", re.IGNORECASE
 )
 _EXISTENTIAL_ANCHOR_RE = re.compile(
     r"^(?:there is|there's|i have)\s+(?:(?:a|an|the)\s+)?(?P<body>.+?)\s+"
     r"(?P<anchor>on my left hand|on my right hand|on my left palm|on my right palm|"
-    r"on my hand|on my palm|on hand|onto my hand|on my head|on the head|"
-    r"on my desk|on the desk|on the table|on a desk|on a table|onto the table|onto my desk|in front of me)[.!]?$",
+    r"onto my left hand|onto my right hand|on my hand|on my palm|on hand|onto my hand|"
+    r"on my head|on the head|on my desk|on the desk|on the table|on a desk|on a table|"
+    r"onto the table|onto my desk|in front of me)[.!?]?$",
     re.IGNORECASE,
 )
 _EXPLICIT_ANIM_RE = re.compile(
-    r"^(?P<anim>rotate|spin|orbit|bounce|fall|hover|pulse|swing|shake|flip)\s+(?:(?:a|an|the)\s+)?(?P<body>.+?)[.!]?$",
+    r"^(?P<anim>rotate|spin|orbit|bounce|fall|hover|pulse|swing|shake|flip)\s+(?:(?:a|an|the)\s+)?(?P<body>.+?)[.!?]?$",
     re.IGNORECASE,
 )
 _MAKE_ANIM_RE = re.compile(
-    r"^make\s+(?:(?:a|an|the)\s+)?(?P<body>.+?)\s+(?P<anim>rotate|spin|orbit|bounce|fall|hover|pulse|swing|shake|flip|run|stand|stop)[.!]?$",
+    r"^make\s+(?:(?:a|an|the)\s+)?(?P<body>.+?)\s+(?P<anim>rotate|spin|orbit|bounce|fall|hover|pulse|swing|shake|flip|run|stand|stop)[.!?]?$",
     re.IGNORECASE,
 )
 _COLOR_UPDATE_RE = re.compile(
     r"^(?:change|update|make|turn)\s+(?:(?:a|an|the)\s+)?(?P<body>.+?)\s+(?:to\s+)?"
-    r"(?P<color>red|blue|green|yellow|black|white|orange|purple|pink|brown|gray|grey)[.!]?$",
+    r"(?P<color>red|blue|green|yellow|black|white|orange|purple|pink|brown|gray|grey)[.!?]?$",
     re.IGNORECASE,
 )
 _ANIM_MAP = {
@@ -110,9 +111,18 @@ _ANIM_MAP = {
     "resume": "resume",
 }
 _COLORS = {"red", "blue", "green", "yellow", "black", "white", "orange", "purple", "pink", "brown", "gray", "grey"}
+_COMPOUND_COLOR_CONCEPTS = frozenset({
+    "black hole",
+    "red blood cell",
+    "white blood cell",
+    "white dwarf",
+    "red giant",
+})
 _ANCHORS = {
     "on my left hand": "hand",
     "on my right hand": "hand",
+    "onto my left hand": "hand",
+    "onto my right hand": "hand",
     "on my left palm": "hand",
     "on my right palm": "hand",
     "on my hand": "hand",
@@ -129,9 +139,27 @@ _ANCHORS = {
     "onto the table": "desk",
     "onto my desk": "desk",
     "in front of me": "person",
+    "over there": "pointer",
+    "over here": "pointer",
+    "right there": "pointer",
+    "right here": "pointer",
+    "there": "pointer",
+    "here": "pointer",
 }
 _SORTED_ANCHORS = sorted(_ANCHORS.items(), key=lambda item: len(item[0]), reverse=True)
 _ANCHOR_OPTION_RE = "|".join(re.escape(k) for k, _ in _SORTED_ANCHORS)
+_FOLLOWUP_ANCHORS = {
+    **_ANCHORS,
+    "back there": "pointer",
+    "where i'm pointing": "pointer",
+    "where i am pointing": "pointer",
+    "to pointer": "pointer",
+    "at pointer": "pointer",
+    "to the pointer": "pointer",
+    "at the pointer": "pointer",
+}
+_SORTED_FOLLOWUP_ANCHORS = sorted(_FOLLOWUP_ANCHORS.items(), key=lambda item: len(item[0]), reverse=True)
+_FOLLOWUP_ANCHOR_OPTION_RE = "|".join(re.escape(k) for k, _ in _SORTED_FOLLOWUP_ANCHORS)
 _FOLLOWUP_ANIM_MAKE_RE = re.compile(
     r"^make\s+(?P<ref>it|this|that)\s+(?P<anim>rotate|spin|orbit|bounce|fall|hover|pulse|swing|shake|flip|run|stand|stop)"
     r"(?:\s+(?P<mod>faster|slower))?$",
@@ -146,7 +174,7 @@ _FOLLOWUP_ANIM_VERB_RE = re.compile(
     re.IGNORECASE,
 )
 _FOLLOWUP_ANIM_CONTROL_RE = re.compile(
-    r"^(?P<anim>stop|pause|resume)(?:\s+the)?\s+animation$",
+    r"^(?P<anim>stop|pause|resume)(?:\s+(?:the\s+)?(?:animation|animating))?$",
     re.IGNORECASE,
 )
 _FOLLOWUP_COLOR_RE = re.compile(
@@ -155,7 +183,7 @@ _FOLLOWUP_COLOR_RE = re.compile(
     re.IGNORECASE,
 )
 _FOLLOWUP_MOVE_RE = re.compile(
-    rf"^(?:move|put)\s+(?P<ref>it|this|that)\s+(?P<anchor>{_ANCHOR_OPTION_RE})$",
+    rf"^(?:move|put|place)\s+(?P<ref>it|this|that)\s+(?P<anchor>{_FOLLOWUP_ANCHOR_OPTION_RE})$",
     re.IGNORECASE,
 )
 _FOLLOWUP_REMOVE_RE = re.compile(
@@ -176,8 +204,8 @@ def _strip_fillers(text_clean: str) -> tuple[str, bool]:
         if _QUESTION_PREFIX_RE.search(prefix):
             is_polite = True
         work = work[m.end():].strip()
-    if is_polite and work.endswith("?"):
-        work = work[:-1].strip()
+    if work.endswith("?"):
+        work = work.rstrip("?").strip()
     return work, is_polite
 
 
@@ -243,7 +271,7 @@ def parse_simple_command(text):
         return None
 
     # Allow 'left'/'right' only inside explicit supported hand/palm anchors, never as standalone directions.
-    guard_text = re.sub(r"\bon my (?:left|right) (?:hand|palm)\b", "on my hand", work_text, flags=re.IGNORECASE)
+    guard_text = re.sub(r"\bon(?:to)? my (?:left|right) (?:hand|palm)\b", "on my hand", work_text, flags=re.IGNORECASE)
     if _DISALLOWED_TOKEN_RE.search(guard_text):
         return None
 
@@ -281,7 +309,7 @@ def parse_simple_command(text):
     else:
         # Check conversational formulations like 'explain how a volcano works' or 'structure of an oxygen atom'
         m2 = re.match(
-            r"^(?:explain how (?:a|an|the)?\s*(?P<exp>.+?)\s*works|show (?:me )?(?:the )?structure of (?:a|an|the )?(?P<struct>.+?))[.!]?$",
+            r"^(?:explain how (?:a|an|the)?\s*(?P<exp>.+?)\s*works|show (?:me )?(?:the )?structure of (?:a|an|the )?(?P<struct>.+?))[.!?]?$",
             work_text,
             re.IGNORECASE,
         )
@@ -304,16 +332,17 @@ def parse_simple_command(text):
 
     if anchor is None:
         body, anchor = _extract_anchor(body)
-    if verb in {"move", "put"} and anchor is None:
+    if verb in {"move", "put", "place"} and anchor is None:
         return None
 
     # Strip prefixes like "the structure of" or "structure of"
     body = re.sub(r"^(?:the\s+)?(?:structure|shape|model|diagram)\s+of\s+(?:an?|the\s+)?", "", body, flags=re.I).strip()
 
     words = body.split()
-    modifier = explicit_color or (words[0] if words and words[0] in _COLORS else None)
-    concept_words = words if explicit_color else (words[1:] if modifier else words)
-    if not concept_words or len(concept_words) > 4 or any(w in _COLORS for w in concept_words):
+    is_compound_color_concept = (explicit_color is None) and (body in _COMPOUND_COLOR_CONCEPTS)
+    modifier = explicit_color or (None if is_compound_color_concept else (words[0] if words and words[0] in _COLORS else None))
+    concept_words = words if (explicit_color or is_compound_color_concept) else (words[1:] if modifier else words)
+    if not concept_words or len(concept_words) > 4 or (not is_compound_color_concept and any(w in _COLORS for w in concept_words)):
         return None
     concept = " ".join(concept_words)
     if concept in _STEEL_BALL_CONTROL_ALIASES or (modifier == "green" and concept == "steel ball"):
@@ -322,11 +351,11 @@ def parse_simple_command(text):
     elif not re.fullmatch(r"[a-z0-9]+(?: [a-z0-9]+){0,3}", concept):
         return None
 
-    if verb in {"show me", "visualize", "display", "render", "bring up", "give me", "create", "draw", "make", "show"}:
+    if verb in {"imagine", "show me", "visualize", "display", "render", "bring up", "give me", "create", "summon", "generate", "draw", "make", "show"}:
         intent = "demonstrating"
     elif verb == "explain":
         intent = "explaining"
-    elif verb in {"remove", "delete", "hide", "move", "put", "animate", "update_color"}:
+    elif verb in {"remove", "delete", "hide", "move", "put", "place", "animate", "update_color"}:
         intent = "instructing"
     else:
         return None
@@ -391,7 +420,7 @@ class FastProcessor:
                 return None
 
             work_text, _ = _strip_fillers(text_clean)
-            work_text = re.sub(r"[.!]+$", "", work_text).strip()
+            work_text = re.sub(r"[.!?]+$", "", work_text).strip()
             if not work_text or _FOLLOWUP_DISALLOWED_RE.search(work_text):
                 return None
 
@@ -448,7 +477,7 @@ class FastProcessor:
 
             m_move = _FOLLOWUP_MOVE_RE.fullmatch(work_text)
             if m_move:
-                anchor = _ANCHORS[m_move.group("anchor").lower()]
+                anchor = _FOLLOWUP_ANCHORS[m_move.group("anchor").lower()]
                 ref = m_move.group("ref").lower()
                 return _build_nlp_payload(
                     text_clean,

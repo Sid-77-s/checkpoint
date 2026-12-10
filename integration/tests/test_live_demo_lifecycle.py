@@ -15,7 +15,7 @@ from integration.generation.renderer3d import SoftwareRenderer3D
 from integration.runtime.multimodal_runtime import MultimodalRuntime
 from integration_live_demo import LiveState
 from extraction.fast_processor import parse_simple_command
-from MagicMirror_Visualisation.src.perception.assets import ConceptAssetStore, render_box_and_asset
+from integration.adapters.asset_store import ConceptAssetStore, render_box_and_asset
 
 FIXTURE = "integration/tests/fixtures/glb_real_world/BoxTextured.glb"
 

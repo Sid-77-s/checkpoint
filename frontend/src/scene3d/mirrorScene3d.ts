@@ -3,6 +3,7 @@ import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import type {
   AnimationInfo,
+  BackendVisualOpportunity,
   CatalogModelEntry,
   InteractionMode,
   MirrorTheme,
@@ -11,6 +12,110 @@ import type {
 } from '../types/mirror.js';
 import { AnimationEngine, normalizeAnimType } from './animationEngine.js';
 import { buildProceduralModel } from './proceduralModels.js';
+
+export type SceneAnchorMode = 'auto' | 'hand' | 'pointing' | 'desk';
+
+const MAX_GLB_CACHE_SIZE = 15;
+
+const TEXTURE_PROP_KEYS = [
+  'map',
+  'normalMap',
+  'roughnessMap',
+  'metalnessMap',
+  'emissiveMap',
+  'aoMap',
+  'alphaMap',
+  'bumpMap',
+  'displacementMap',
+  'envMap',
+  'lightMap',
+] as const;
+
+interface MaterialBaseSnapshot {
+  material: THREE.Material;
+  colorHex: number | null;
+  vertexColors: boolean;
+}
+
+function nowPerfMs(): number {
+  if (typeof performance !== 'undefined' && typeof performance.now === 'function') {
+    return performance.now();
+  }
+  return Date.now();
+}
+
+export function disposeMaterialResources(
+  material: THREE.Material,
+  disposeTextures = true
+): void {
+  if (disposeTextures) {
+    const rec = material as unknown as Record<string, unknown>;
+    for (const key of TEXTURE_PROP_KEYS) {
+      const tex = rec[key];
+      if (tex && typeof (tex as THREE.Texture).dispose === 'function') {
+        (tex as THREE.Texture).dispose();
+      }
+    }
+  }
+  material.dispose();
+}
+
+export function disposeObject3D(root: THREE.Object3D, disposeTextures = true): void {
+  const disposedGeos = new Set<THREE.BufferGeometry>();
+  const disposedMats = new Set<THREE.Material>();
+
+  root.traverse((obj) => {
+    const mesh = obj as THREE.Mesh;
+    if (mesh.geometry && !disposedGeos.has(mesh.geometry)) {
+      disposedGeos.add(mesh.geometry);
+      mesh.geometry.dispose();
+    }
+
+    const activeMats = mesh.material
+      ? Array.isArray(mesh.material)
+        ? mesh.material
+        : [mesh.material]
+      : [];
+    for (const m of activeMats) {
+      if (m && !disposedMats.has(m)) {
+        disposedMats.add(m);
+        disposeMaterialResources(m, disposeTextures);
+      }
+    }
+
+    const baseSnapshots = mesh.userData?.baseMaterialSnapshots as
+      | MaterialBaseSnapshot[]
+      | undefined;
+    if (Array.isArray(baseSnapshots)) {
+      for (const snap of baseSnapshots) {
+        if (snap.material && !disposedMats.has(snap.material)) {
+          disposedMats.add(snap.material);
+          disposeMaterialResources(snap.material, disposeTextures);
+        }
+      }
+      delete mesh.userData.baseMaterialSnapshots;
+    }
+  });
+}
+
+function cloneTemplateWithOwnedGeometriesAndMaterials(
+  template: THREE.Object3D
+): THREE.Group {
+  const cloned = template.clone(true) as THREE.Group;
+  cloned.traverse((obj) => {
+    const mesh = obj as THREE.Mesh;
+    if (!mesh.isMesh) return;
+    if (mesh.geometry) {
+      mesh.geometry = mesh.geometry.clone();
+    }
+    if (mesh.material) {
+      mesh.material = Array.isArray(mesh.material)
+        ? mesh.material.map((m) => m.clone())
+        : mesh.material.clone();
+    }
+  });
+  return cloned;
+}
 
 const COLOR_HEX_MAP: Record<string, number> = {
   red: 0xef4444,
@@ -78,8 +183,12 @@ export class MirrorScene3D {
   private aliasCatalog = new Map<string, CatalogModelEntry>();
 
   private animationEngine = new AnimationEngine();
+  private activeAnchorGroup: THREE.Group | null = null;
   private activeObjectWrapper: THREE.Group | null = null;
+  private activeIsCachedTemplate = false;
   private internalAnimFn: ((t: number) => void) | null = null;
+  private glbTemplateCache = new Map<string, THREE.Object3D>();
+  private loadGltfFn?: (url: string) => Promise<THREE.Object3D>;
 
   private loadSeq = 0;
   private activeVisualId: string | null = null;
@@ -88,14 +197,18 @@ export class MirrorScene3D {
   private activeSpatial: SpatialInfo | null = null;
   private activeAnimation: AnimationInfo | null = null;
   private activeIsSteelBall = false;
+  private liveOpportunity: BackendVisualOpportunity | null = null;
+  private liveAnchorMode: SceneAnchorMode = 'auto';
   private theme: MirrorTheme = 'daylight';
   private interactionMode: InteractionMode = 'interact3d';
+  private isUserOrbiting = false;
+  private disposed = false;
 
   private cssWidth = 640;
   private cssHeight = 400;
   private rafId: number | null = null;
   private resizeObserver: ResizeObserver | null = null;
-  private startPerfMs = performance.now();
+  private startPerfMs = nowPerfMs();
 
   private onPointingSpotSelected?: (nx: number, ny: number) => void;
   private pointerDownPos: { x: number; y: number } | null = null;
@@ -105,17 +218,19 @@ export class MirrorScene3D {
     options: {
       catalog?: CatalogModelEntry[];
       onPointingSpotSelected?: (nx: number, ny: number) => void;
+      loadGltfFn?: (url: string) => Promise<THREE.Object3D>;
     } = {}
   ) {
     this.container = container;
     this.onPointingSpotSelected = options.onPointingSpotSelected;
+    this.loadGltfFn = options.loadGltfFn;
 
     this.canvas = document.createElement('canvas');
     this.canvas.className = 'mirror-3d-canvas';
     this.canvas.setAttribute('aria-label', '3D Concept Viewport');
     this.canvas.style.pointerEvents = 'auto';
 
-    // Visual Opportunity dashed bounding box & concept badge (matching integration_live_demo.py)
+    // Visual Opportunity dashed bounding box & concept badge (single owner across Public Web Mode)
     this.opportunityBoxEl = document.createElement('div');
     this.opportunityBoxEl.className = 'opportunity-box is-hidden';
     this.opportunityBoxEl.setAttribute('aria-hidden', 'true');
@@ -153,12 +268,14 @@ export class MirrorScene3D {
     };
 
     let gl: WebGLRenderingContext | WebGL2RenderingContext | null = null;
-    try {
-      gl =
-        (this.canvas.getContext('webgl2', glOpts) as WebGL2RenderingContext | null) ||
-        (this.canvas.getContext('webgl', glOpts) as WebGLRenderingContext | null);
-    } catch {
-      gl = null;
+    if (typeof this.canvas.getContext === 'function') {
+      try {
+        gl =
+          (this.canvas.getContext('webgl2', glOpts) as WebGL2RenderingContext | null) ||
+          (this.canvas.getContext('webgl', glOpts) as WebGLRenderingContext | null);
+      } catch {
+        gl = null;
+      }
     }
 
     if (gl) {
@@ -175,6 +292,10 @@ export class MirrorScene3D {
         this.isWebGL = true;
 
         this.scene = new THREE.Scene();
+        this.activeAnchorGroup = new THREE.Group();
+        this.activeAnchorGroup.name = 'active-anchor-group';
+        this.scene.add(this.activeAnchorGroup);
+
         this.camera = new THREE.PerspectiveCamera(42, 16 / 10, 0.1, 100);
         this.camera.position.set(0, 0.35, 4.6);
 
@@ -194,6 +315,12 @@ export class MirrorScene3D {
         this.controls.minDistance = 2.2;
         this.controls.maxDistance = 8.5;
         this.controls.enabled = this.interactionMode === 'interact3d';
+        this.controls.addEventListener('start', () => {
+          this.isUserOrbiting = true;
+        });
+        this.controls.addEventListener('end', () => {
+          this.isUserOrbiting = false;
+        });
 
         this.gltfLoader = new GLTFLoader();
         return;
@@ -205,11 +332,24 @@ export class MirrorScene3D {
 
     // 2D Canvas Isometric/Sketch Fallback when WebGL is unavailable (zero console errors)
     this.isWebGL = false;
-    this.fallbackCtx = this.canvas.getContext('2d');
+    if (this.loadGltfFn) {
+      this.scene = new THREE.Scene();
+      this.activeAnchorGroup = new THREE.Group();
+      this.activeAnchorGroup.name = 'active-anchor-group';
+      this.scene.add(this.activeAnchorGroup);
+    }
+    if (typeof this.canvas.getContext === 'function') {
+      try {
+        this.fallbackCtx = this.canvas.getContext('2d');
+      } catch {
+        this.fallbackCtx = null;
+      }
+    }
   }
 
   private bindStagePointerEvents(): void {
     this.canvas.addEventListener('pointerdown', (ev) => {
+      if (ev.button !== 0) return;
       this.pointerDownPos = { x: ev.clientX, y: ev.clientY };
     });
     this.canvas.addEventListener('pointerup', (ev) => {
@@ -221,8 +361,10 @@ export class MirrorScene3D {
       if (Math.hypot(dx, dy) < 6 && this.onPointingSpotSelected) {
         const rect = this.canvas.getBoundingClientRect();
         if (rect.width > 0 && rect.height > 0) {
-          const nx = (ev.clientX - rect.left) / rect.width;
-          const ny = (ev.clientY - rect.top) / rect.height;
+          const rawNx = (ev.clientX - rect.left) / rect.width;
+          const rawNy = (ev.clientY - rect.top) / rect.height;
+          const nx = Math.max(0.05, Math.min(0.95, rawNx));
+          const ny = Math.max(0.05, Math.min(0.95, rawNy));
           this.onPointingSpotSelected(nx, ny);
         }
       }
@@ -271,6 +413,10 @@ export class MirrorScene3D {
     return this.isWebGL;
   }
 
+  getGlbCacheKeys(): string[] {
+    return Array.from(this.glbTemplateCache.keys());
+  }
+
   getActiveVisualState(): {
     visualId: string | null;
     concept: string | null;
@@ -283,6 +429,37 @@ export class MirrorScene3D {
       color: this.activeColor,
       animation: this.activeAnimation,
     };
+  }
+
+  /**
+   * 60 FPS single-owner sync for VisualOpportunity box & outer anchor group.
+   * Updates overlay & anchor group position smoothly WITHOUT clobbering
+   * AnimationEngine phase/time or calling controls.update() every frame.
+   */
+  syncVisualOpportunity(
+    opp: BackendVisualOpportunity | null,
+    anchorMode?: SceneAnchorMode
+  ): void {
+    const modeChanged = anchorMode !== undefined && anchorMode !== this.liveAnchorMode;
+    if (anchorMode !== undefined) {
+      this.liveAnchorMode = anchorMode;
+    }
+    this.liveOpportunity = opp ? { ...opp } : null;
+
+    if (this.activeAnchorGroup && this.activeVisualId) {
+      const [nx, ny] = this.getEffectiveNormalizedCenter();
+      const worldPos = this.normalizedToWorld(nx, ny);
+      const s = Math.max(0.4, Math.min(2.0, this.activeSpatial?.scale ?? 1.0));
+      this.activeAnchorGroup.position.copy(worldPos);
+      this.activeAnchorGroup.scale.setScalar(s);
+
+      if (modeChanged && this.controls) {
+        this.controls.target.copy(worldPos);
+        this.controls.update();
+      }
+    }
+
+    this.updateOpportunityOverlay();
   }
 
   applyVisualPlan(plan: VisualPlan): void {
@@ -327,7 +504,7 @@ export class MirrorScene3D {
     if (plan.spatial) {
       this.activeSpatial = plan.spatial;
       this.updateOpportunityOverlay();
-      this.applySpatialTransform();
+      this.applySpatialTransform(true);
     }
     if (plan.action === 'ANIMATE' && plan.animation && this.activeVisualId) {
       this.activeAnimation = plan.animation;
@@ -355,27 +532,33 @@ export class MirrorScene3D {
 
   private clearCurrentObject(): void {
     this.internalAnimFn = null;
-    if (this.activeObjectWrapper && this.scene) {
-      this.scene.remove(this.activeObjectWrapper);
-      this.disposeObject3D(this.activeObjectWrapper);
+    if (this.activeObjectWrapper) {
+      this.activeObjectWrapper.removeFromParent();
+      disposeObject3D(this.activeObjectWrapper, !this.activeIsCachedTemplate);
     }
     this.activeObjectWrapper = null;
+    this.activeIsCachedTemplate = false;
   }
 
-  private disposeObject3D(root: THREE.Object3D): void {
-    root.traverse((obj) => {
-      const mesh = obj as THREE.Mesh;
-      if (mesh.geometry) {
-        mesh.geometry.dispose();
+  private putGlbCache(fileKey: string, template: THREE.Object3D): void {
+    const existing = this.glbTemplateCache.get(fileKey);
+    if (existing) {
+      this.glbTemplateCache.delete(fileKey);
+      if (existing !== template) {
+        disposeObject3D(existing, true);
       }
-      if (mesh.material) {
-        if (Array.isArray(mesh.material)) {
-          mesh.material.forEach((m) => m.dispose());
-        } else {
-          mesh.material.dispose();
-        }
+    }
+    this.glbTemplateCache.set(fileKey, template);
+
+    while (this.glbTemplateCache.size > MAX_GLB_CACHE_SIZE) {
+      const oldestKey = this.glbTemplateCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      const evicted = this.glbTemplateCache.get(oldestKey);
+      this.glbTemplateCache.delete(oldestKey);
+      if (evicted) {
+        disposeObject3D(evicted, true);
       }
-    });
+    }
   }
 
   private resolveCatalogEntry(concept: string): CatalogModelEntry | null {
@@ -397,8 +580,8 @@ export class MirrorScene3D {
     const seq = ++this.loadSeq;
     this.clearCurrentObject();
 
-    // If 2D fallback mode, we don't load Three.js GLB meshes; 2D renderer draws directly from activeConcept/activeColor/activeAnimation
-    if (!this.isWebGL || !this.scene) {
+    // If 2D fallback mode without injected GLTF loader, 2D renderer draws directly from activeConcept/activeColor/activeAnimation
+    if ((!this.isWebGL && !this.loadGltfFn) || !this.scene) {
       if (this.activeAnimation) {
         this.applyAnimationConfig(visualId, this.activeAnimation);
       }
@@ -406,42 +589,95 @@ export class MirrorScene3D {
     }
 
     const catalogEntry = this.resolveCatalogEntry(concept);
-    if (catalogEntry && this.gltfLoader) {
+    if (catalogEntry && (this.gltfLoader || this.loadGltfFn)) {
+      const cacheKey = catalogEntry.file;
+      const cached = this.glbTemplateCache.get(cacheKey);
+      if (cached) {
+        this.glbTemplateCache.delete(cacheKey);
+        this.glbTemplateCache.set(cacheKey, cached);
+        const cloned = cloneTemplateWithOwnedGeometriesAndMaterials(cached);
+        this.mountNormalizedModel(visualId, cloned, false, null, true);
+        return;
+      }
+
       const url = `./assets/models/${catalogEntry.file}`;
-      this.gltfLoader.load(
-        url,
-        (gltf) => {
-          // Race condition guard: discard stale loads
-          if (seq !== this.loadSeq || visualId !== this.activeVisualId) {
-            this.disposeObject3D(gltf.scene);
+      const loaderPromise = this.loadGltfFn
+        ? this.loadGltfFn(url)
+        : new Promise<THREE.Object3D>((resolve, reject) => {
+            this.gltfLoader!.load(
+              url,
+              (gltf) => resolve(gltf.scene),
+              undefined,
+              (err) => reject(err)
+            );
+          });
+
+      void loaderPromise
+        .then((loadedScene) => {
+          if (this.disposed) {
+            disposeObject3D(loadedScene, true);
             return;
           }
-          this.mountNormalizedModel(visualId, gltf.scene, false, null);
-        },
-        undefined,
-        () => {
-          if (seq !== this.loadSeq || visualId !== this.activeVisualId) return;
+          this.putGlbCache(cacheKey, loadedScene);
+          if (seq !== this.loadSeq || visualId !== this.activeVisualId) {
+            return;
+          }
+          const instance = cloneTemplateWithOwnedGeometriesAndMaterials(loadedScene);
+          this.mountNormalizedModel(visualId, instance, false, null, true);
+        })
+        .catch(() => {
+          if (this.disposed || seq !== this.loadSeq || visualId !== this.activeVisualId) return;
           const proc = buildProceduralModel(concept);
-          this.mountNormalizedModel(visualId, proc.group, proc.isSteelBall, proc.updateInternalAnimation ?? null);
-        }
-      );
+          this.mountNormalizedModel(
+            visualId,
+            proc.group,
+            proc.isSteelBall,
+            proc.updateInternalAnimation ?? null,
+            false
+          );
+        });
       return;
     }
 
     const proc = buildProceduralModel(concept);
-    this.mountNormalizedModel(visualId, proc.group, proc.isSteelBall, proc.updateInternalAnimation ?? null);
+    this.mountNormalizedModel(
+      visualId,
+      proc.group,
+      proc.isSteelBall,
+      proc.updateInternalAnimation ?? null,
+      false
+    );
+  }
+
+  private captureBaseMaterials(root: THREE.Object3D): void {
+    root.traverse((obj) => {
+      const mesh = obj as THREE.Mesh;
+      if (!mesh.isMesh || !mesh.material) return;
+      const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+      const snapshots: MaterialBaseSnapshot[] = mats.map((m) => {
+        const std = m as THREE.MeshStandardMaterial;
+        return {
+          material: m,
+          colorHex: std.color ? std.color.getHex() : null,
+          vertexColors: Boolean(m.vertexColors),
+        };
+      });
+      mesh.userData.baseMaterialSnapshots = snapshots;
+      mesh.userData.hasOverrideMaterial = false;
+    });
   }
 
   private mountNormalizedModel(
     visualId: string,
     rawModel: THREE.Object3D,
     isSteelBall: boolean,
-    internalAnim: ((t: number) => void) | null
+    internalAnim: ((t: number) => void) | null,
+    isCachedTemplate = false
   ): void {
     if (!this.scene) return;
     this.clearCurrentObject();
 
-    // Normalize bounding box to target size (~1.55 world units)
+    // Normalize bounding box to target size (~1.45 world units)
     const box = new THREE.Box3().setFromObject(rawModel);
     const size = new THREE.Vector3();
     const center = new THREE.Vector3();
@@ -461,13 +697,21 @@ export class MirrorScene3D {
     wrapper.name = `visual:${visualId}`;
     wrapper.add(pivot);
 
+    this.captureBaseMaterials(wrapper);
+
     this.activeIsSteelBall = this.activeIsSteelBall || isSteelBall;
+    this.activeIsCachedTemplate = isCachedTemplate;
     this.internalAnimFn = internalAnim;
     this.activeObjectWrapper = wrapper;
-    this.scene.add(wrapper);
+
+    if (this.activeAnchorGroup) {
+      this.activeAnchorGroup.add(wrapper);
+    } else {
+      this.scene.add(wrapper);
+    }
 
     // Reconcile pending spatial position, color tint, and animation received while loading
-    this.applySpatialTransform();
+    this.applySpatialTransform(true);
     if (this.activeColor) {
       this.applyColorTint(wrapper, this.activeColor);
     }
@@ -487,6 +731,25 @@ export class MirrorScene3D {
     return [0.5, 0.48];
   }
 
+  private getEffectiveNormalizedCenter(): [number, number] {
+    if (this.liveOpportunity?.available) {
+      if (this.liveOpportunity.center && this.liveOpportunity.center.length === 2) {
+        return [
+          Math.max(0.08, Math.min(0.92, this.liveOpportunity.center[0])),
+          Math.max(0.10, Math.min(0.90, this.liveOpportunity.center[1])),
+        ];
+      }
+      if (this.liveOpportunity.bbox && this.liveOpportunity.bbox.length === 4) {
+        const [x1, y1, x2, y2] = this.liveOpportunity.bbox;
+        return [
+          Math.max(0.08, Math.min(0.92, (x1 + x2) * 0.5)),
+          Math.max(0.10, Math.min(0.90, (y1 + y2) * 0.5)),
+        ];
+      }
+    }
+    return this.getAnchorNormalizedPos();
+  }
+
   private normalizedToWorld(nx: number, ny: number): THREE.Vector3 {
     const aspect = this.cssWidth / Math.max(1, this.cssHeight);
     const fovRad = THREE.MathUtils.degToRad(42);
@@ -498,23 +761,30 @@ export class MirrorScene3D {
     return new THREE.Vector3(wx, wy, 0);
   }
 
-  private applySpatialTransform(): void {
-    const [nx, ny] = this.getAnchorNormalizedPos();
+  private applySpatialTransform(updateControlsTarget = true): void {
+    const [nx, ny] = this.getEffectiveNormalizedCenter();
     const worldPos = this.normalizedToWorld(nx, ny);
-    const s = this.activeSpatial?.scale ?? 1.0;
+    const s = Math.max(0.4, Math.min(2.0, this.activeSpatial?.scale ?? 1.0));
 
-    if (this.activeObjectWrapper && this.activeVisualId) {
+    if (this.activeAnchorGroup && this.activeObjectWrapper && this.activeVisualId) {
+      this.activeAnchorGroup.position.copy(worldPos);
+      this.activeAnchorGroup.scale.setScalar(s);
+      this.activeObjectWrapper.position.set(0, 0, 0);
+      this.activeObjectWrapper.scale.setScalar(1);
+      this.animationEngine.registerBasePose(this.activeVisualId, this.activeObjectWrapper);
+    } else if (this.activeObjectWrapper && this.activeVisualId) {
       this.activeObjectWrapper.position.copy(worldPos);
-      this.activeObjectWrapper.scale.setScalar(Math.max(0.4, Math.min(2.0, s)));
+      this.activeObjectWrapper.scale.setScalar(s);
       this.animationEngine.registerBasePose(this.activeVisualId, this.activeObjectWrapper);
     }
-    if (this.controls) {
+
+    if (updateControlsTarget && this.controls) {
       this.controls.target.copy(worldPos);
       this.controls.update();
     }
   }
 
-  private applyColorTint(root: THREE.Object3D, colorName: string): void {
+  applyColorTint(root: THREE.Object3D, colorName: string): void {
     const hex = COLOR_HEX_MAP[colorName.toLowerCase()];
     if (hex === undefined) return;
     const targetColor = new THREE.Color(hex);
@@ -522,16 +792,53 @@ export class MirrorScene3D {
     root.traverse((obj) => {
       const mesh = obj as THREE.Mesh;
       if (!mesh.isMesh || !mesh.material) return;
-      const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
-      const cloned = mats.map((m) => {
-        const copy = m.clone();
+
+      const wasArray = Array.isArray(mesh.material);
+      const currentMats = wasArray
+        ? (mesh.material as THREE.Material[])
+        : [mesh.material as THREE.Material];
+
+      let snapshots = mesh.userData?.baseMaterialSnapshots as
+        | MaterialBaseSnapshot[]
+        | undefined;
+      if (!Array.isArray(snapshots) || snapshots.length !== currentMats.length) {
+        snapshots = currentMats.map((m) => {
+          const std = m as THREE.MeshStandardMaterial;
+          return {
+            material: m,
+            colorHex: std.color ? std.color.getHex() : null,
+            vertexColors: Boolean(m.vertexColors),
+          };
+        });
+        mesh.userData.baseMaterialSnapshots = snapshots;
+      }
+
+      if (mesh.userData.hasOverrideMaterial) {
+        for (const oldOverride of currentMats) {
+          if (!snapshots.some((s) => s.material === oldOverride)) {
+            oldOverride.dispose();
+          }
+        }
+      }
+
+      const nextMats = snapshots.map((snap) => {
+        const copy = snap.material.clone();
         const std = copy as THREE.MeshStandardMaterial;
         if (std.color) {
+          if (snap.colorHex !== null) {
+            std.color.setHex(snap.colorHex);
+          }
           std.color.lerp(targetColor, 0.85);
         }
+        if (copy.vertexColors) {
+          copy.vertexColors = false;
+        }
+        copy.needsUpdate = true;
         return copy;
       });
-      mesh.material = Array.isArray(mesh.material) ? cloned : cloned[0];
+
+      mesh.userData.hasOverrideMaterial = true;
+      mesh.material = wasArray ? nextMats : nextMats[0];
     });
   }
 
@@ -555,7 +862,20 @@ export class MirrorScene3D {
   }
 
   private getOpportunityBoxRect(): { x: number; y: number; w: number; h: number } {
-    const [nx, ny] = this.getAnchorNormalizedPos();
+    if (this.liveOpportunity?.available && this.liveOpportunity.bbox?.length === 4) {
+      const [x1, y1, x2, y2] = this.liveOpportunity.bbox;
+      const rawW = Math.round((x2 - x1) * this.cssWidth);
+      const rawH = Math.round((y2 - y1) * this.cssHeight);
+      const boxW = Math.round(Math.min(this.cssWidth - 20, Math.max(120, rawW)));
+      const boxH = Math.round(Math.min(this.cssHeight - 40, Math.max(110, rawH)));
+      const cx = ((x1 + x2) * 0.5) * this.cssWidth;
+      const cy = ((y1 + y2) * 0.5) * this.cssHeight;
+      const x = Math.round(Math.max(10, Math.min(this.cssWidth - boxW - 10, cx - boxW / 2)));
+      const y = Math.round(Math.max(30, Math.min(this.cssHeight - boxH - 10, cy - boxH / 2)));
+      return { x, y, w: boxW, h: boxH };
+    }
+
+    const [nx, ny] = this.getEffectiveNormalizedCenter();
     const boxW = Math.round(Math.min(250, Math.max(138, this.cssWidth * 0.34)));
     const boxH = Math.round(Math.min(220, Math.max(122, this.cssHeight * 0.44)));
     const x = Math.round(Math.max(10, Math.min(this.cssWidth - boxW - 10, nx * this.cssWidth - boxW / 2)));
@@ -581,10 +901,16 @@ export class MirrorScene3D {
   }
 
   resize(): void {
-    const rect = this.container.getBoundingClientRect();
+    const rect =
+      typeof this.container.getBoundingClientRect === 'function'
+        ? this.container.getBoundingClientRect()
+        : { width: 640, height: 400 };
     const w = Math.max(240, Math.round(rect.width || 640));
     const h = Math.max(180, Math.round(rect.height || 400));
-    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const dpr =
+      typeof window !== 'undefined' && typeof window.devicePixelRatio === 'number'
+        ? Math.min(2, window.devicePixelRatio || 1)
+        : 1;
 
     this.cssWidth = w;
     this.cssHeight = h;
@@ -594,7 +920,7 @@ export class MirrorScene3D {
       this.renderer.setSize(w, h, false);
       this.camera.aspect = w / h;
       this.camera.updateProjectionMatrix();
-      this.applySpatialTransform();
+      this.applySpatialTransform(false);
     } else if (this.fallbackCtx) {
       this.canvas.width = Math.round(w * dpr);
       this.canvas.height = Math.round(h * dpr);
@@ -642,8 +968,12 @@ export class MirrorScene3D {
   }
 
   private startLoop(): void {
+    if (typeof requestAnimationFrame !== 'function') {
+      return;
+    }
     const tick = () => {
-      const nowSec = (performance.now() - this.startPerfMs) / 1000;
+      if (this.disposed) return;
+      const nowSec = (nowPerfMs() - this.startPerfMs) / 1000;
       if (this.isWebGL && this.renderer && this.scene && this.camera) {
         if (this.activeObjectWrapper && this.activeVisualId) {
           const track = this.animationEngine.getTrack(this.activeVisualId);
@@ -652,7 +982,9 @@ export class MirrorScene3D {
             this.internalAnimFn(track ? animT : nowSec);
           }
         }
-        this.controls?.update();
+        if (this.isUserOrbiting) {
+          this.controls?.update();
+        }
         this.renderer.render(this.scene, this.camera);
       } else if (this.fallbackCtx) {
         this.render2DFallback(nowSec);
@@ -833,14 +1165,27 @@ export class MirrorScene3D {
   }
 
   destroy(): void {
-    if (this.rafId !== null) {
+    this.disposed = true;
+    this.loadSeq += 1;
+    if (this.rafId !== null && typeof cancelAnimationFrame === 'function') {
       cancelAnimationFrame(this.rafId);
       this.rafId = null;
     }
     this.resizeObserver?.disconnect();
+    this.resizeObserver = null;
     this.clearCurrentObject();
+    for (const template of this.glbTemplateCache.values()) {
+      disposeObject3D(template, true);
+    }
+    this.glbTemplateCache.clear();
+    if (this.activeAnchorGroup) {
+      this.activeAnchorGroup.removeFromParent();
+      this.activeAnchorGroup = null;
+    }
     this.controls?.dispose();
+    this.controls = null;
     this.renderer?.dispose();
+    this.renderer = null;
     this.canvas.remove();
     this.opportunityBoxEl.remove();
   }

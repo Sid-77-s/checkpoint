@@ -341,7 +341,7 @@ def test_f4_boundary_camera_frame_none_stalls_during_run(isolated_live_demo_env,
 
 def test_f4_boundary_2d_grayscale_asset_image_does_not_crash_render(tmp_path):
     """F4 boundary: 2D grayscale (ndim == 2) asset image renders inside render_box_and_asset without IndexError."""
-    from MagicMirror_Visualisation.src.perception.assets import ConceptAssetStore, render_box_and_asset
+    from integration.adapters.asset_store import ConceptAssetStore, render_box_and_asset
 
     store = ConceptAssetStore(asset_dir=tmp_path)
     gray = np.full((64, 64), 180, dtype=np.uint8)
@@ -354,7 +354,7 @@ def test_f4_boundary_2d_grayscale_asset_image_does_not_crash_render(tmp_path):
 def test_f4_boundary_unavailable_concept_120_frames_no_stall_or_crash(tmp_path):
     """F4 boundary: Missing concepts ('planet', 'head') across 120 frames must not crash or stall on disk stat."""
     import integration_live_demo as demo
-    from MagicMirror_Visualisation.src.perception.assets import ConceptAssetStore
+    from integration.adapters.asset_store import ConceptAssetStore
 
     store = ConceptAssetStore(asset_dir=tmp_path)
     scene = make_scene_state(hand_available=True)
@@ -371,7 +371,7 @@ def test_f4_boundary_unavailable_concept_120_frames_no_stall_or_crash(tmp_path):
 def test_f4_boundary_zero_area_and_oob_bbox_clamped_safely(isolated_generation_engine):
     """F4 boundary: Zero-area and out-of-bounds bboxes are clamped cleanly without OpenCV errors."""
     import integration_live_demo as demo
-    from MagicMirror_Visualisation.src.perception.assets import render_box_and_asset
+    from integration.adapters.asset_store import render_box_and_asset
     from integration.generation import GenerationRequest
 
     engine, store = isolated_generation_engine
@@ -590,7 +590,7 @@ def test_f6_boundary_tiny_and_oob_bbox_software_renderer():
 
 def test_f6_boundary_2d_fallback_alpha_compositing_edge_clipping():
     """F6 boundary: BGRA asset inside edge-clipping bbox clips cleanly without shape errors."""
-    from MagicMirror_Visualisation.src.perception.assets import ConceptAsset, render_box_and_asset
+    from integration.adapters.asset_store import ConceptAsset, render_box_and_asset
 
     bgra = np.full((200, 200, 4), 200, dtype=np.uint8)
     asset = ConceptAsset(concept="edge_badge", image=bgra, status="ready")

@@ -15,7 +15,7 @@ from extraction.fast_processor import parse_simple_command
 from integration.generation import GenerationEngine, GenerationRequest
 from integration.generation.renderer3d import SoftwareRenderer3D
 from integration.generation.model3d import load_glb
-from MagicMirror_Visualisation.src.perception.assets import ConceptAssetStore
+from integration.adapters.asset_store import ConceptAssetStore
 
 
 SAMPLE_COMMANDS = [

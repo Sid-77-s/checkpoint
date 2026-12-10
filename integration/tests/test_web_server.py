@@ -37,7 +37,7 @@ from integration.generation import GenerationEngine
 from integration.multimodal_fusion.schemas import ActionType
 from integration.web.server import MirrorHttpServer
 from integration.web.session import LiveMirrorSession
-from MagicMirror_Visualisation.src.perception.assets import ConceptAssetStore
+from integration.adapters.asset_store import ConceptAssetStore
 from MagicMirror_Visualisation.src.perception.models import (
     ActivityState,
     Gesture,
@@ -792,5 +792,322 @@ def test_timeline_ordered_newest_first_after_more_than_18_entries(server_ctx):
     assert timeline[0]["utterance"] == "Make it spin"
     assert timeline[1]["utterance"] == "Change it to white"
     assert timeline[-1]["utterance"] == "Show me Saturn"
+
+
+def test_wake_word_pre_filters_before_fast_processor(server_ctx):
+    base = server_ctx.base_url
+    session = server_ctx.session
+    session.fast_proc.start_processing(session.text_queue, session.nlp_queue, session.ui_queue)
+
+    code, res = _http_json(f"{base}/api/mirror/mic", "POST", {"enabled": True, "mode": "wake_word"})
+    assert code == 200
+    assert res["state"]["hardware"]["mic_mode"] == "wake_word"
+
+    # 1. Utterance without wake word is dropped before FastProcessor
+    session.text_queue.put({"text": "Show me Saturn", "is_partial": False, "timestamp": time.time()})
+    time.sleep(0.15)
+    _, st = _http_json(f"{base}/api/state")
+    assert st["active_concept"] is None
+    assert server_ctx.qwen.received == []
+
+    # 2. Utterance with "Hey Mirror," is stripped before FastProcessor and activates Saturn
+    session.text_queue.put({"text": "Hey Mirror, show me Saturn", "is_partial": False, "timestamp": time.time()})
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
+        _, st = _http_json(f"{base}/api/state")
+        if (st.get("active_concept") or "").lower() == "saturn":
+            break
+        time.sleep(0.02)
+    _, st = _http_json(f"{base}/api/state")
+    assert (st["active_concept"] or "").lower() == "saturn"
+    assert st["active_visual_id"] == "saturn"
+    assert st["plan"]["action"] == "CREATE"
+    assert st["transcript"]["text"] == "show me Saturn"
+
+    # 3. Follow-up within 12s wake window passes without repeating wake word
+    session.text_queue.put({"text": "Make it spin", "is_partial": False, "timestamp": time.time()})
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
+        _, st = _http_json(f"{base}/api/state")
+        if st.get("plan", {}).get("action") == "ANIMATE":
+            break
+        time.sleep(0.02)
+    _, st = _http_json(f"{base}/api/state")
+    assert st["plan"]["action"] == "ANIMATE"
+
+    # 4. Expired wake window drops non-wake utterance, and bare "Magic Mirror" opens window cleanly
+    with session._state_lock:
+        session._wake_session_until = time.monotonic() - 1.0
+    session.text_queue.put({"text": "Change it to red", "is_partial": False, "timestamp": time.time()})
+    time.sleep(0.15)
+    _, st = _http_json(f"{base}/api/state")
+    assert st["plan"]["action"] == "ANIMATE"
+
+    # Bare wake word opens 12s window without forwarding empty text
+    session.text_queue.put({"text": "Magic Mirror", "is_partial": False, "timestamp": time.time()})
+    with session._state_lock:
+        assert session._wake_session_until > time.monotonic()
+    session.text_queue.put({"text": "Change it to blue", "is_partial": False, "timestamp": time.time()})
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
+        _, st = _http_json(f"{base}/api/state")
+        if st.get("plan", {}).get("action") == "UPDATE":
+            break
+        time.sleep(0.02)
+    _, st = _http_json(f"{base}/api/state")
+    assert st["plan"]["action"] == "UPDATE"
+
+
+def test_push_to_talk_ptt_active_non_destructive_flush(server_ctx):
+    from sandbox.asr.whisper_transcriber import WhisperTranscriber
+
+    base = server_ctx.base_url
+    session = server_ctx.session
+    session.fast_proc.start_processing(session.text_queue, session.nlp_queue, session.ui_queue)
+
+    class _FakeWhisperModel:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def transcribe(self, audio_arr, **kwargs):
+            self.calls += 1
+            assert len(audio_arr) >= 3200
+            return [
+                SimpleNamespace(
+                    text="Show me Saturn",
+                    no_speech_prob=0.05,
+                    avg_logprob=-0.2,
+                    compression_ratio=1.1,
+                )
+            ], {}
+
+    real_asr = WhisperTranscriber.__new__(WhisperTranscriber)
+    real_asr.model_size = "base.en"
+    real_asr.device = "cpu"
+    real_asr.compute_type = "int8"
+    real_asr.sample_rate = 16000
+    real_asr.device_index = 1
+    real_asr.initial_prompt = "Saturn"
+    real_asr.model = _FakeWhisperModel()
+    real_asr.is_transcribing = False
+    real_asr.thread = None
+    real_asr.audio_buffer = np.array([], dtype=np.float32)
+    real_asr.max_window_seconds = 12.0
+    real_asr.transcribe_interval = 0.5
+    real_asr.last_transcribe_time = 0.0
+    real_asr.silence_threshold = 0.015
+    real_asr.noise_floor_rms = 0.004
+    real_asr.silence_duration = 0.0
+    real_asr.max_silence = 0.45
+    real_asr.preroll_seconds = 0.35
+    real_asr.min_window_duration = 0.5
+    real_asr.min_speech_duration = 0.18
+    real_asr.min_onset_frames = 3
+    real_asr._onset_frames = 0
+    real_asr._preroll_buffer = np.array([], dtype=np.float32)
+    real_asr._in_speech = False
+    real_asr._speech_duration = 0.0
+    real_asr._dc_offset = 0.0
+    real_asr._dc_initialized = False
+    real_asr._last_rms = 0.0
+    real_asr._last_queue_depth = 0
+    real_asr._rejected_hallucinations = 0
+    real_asr._buffer_lock = threading.Lock()
+    session.asr = real_asr
+
+    # Invalid ptt_active rejected with 400
+    code, err = _http_json(
+        f"{base}/api/mirror/mic",
+        "POST",
+        {"enabled": True, "mode": "push_to_talk", "ptt_active": "yes"},
+    )
+    assert code == 400 and err["ok"] is False
+
+    # Entering push_to_talk without ptt_active=True gates mic closed
+    code, res = _http_json(f"{base}/api/mirror/mic", "POST", {"enabled": True, "mode": "push_to_talk"})
+    assert code == 200
+    assert res["state"]["hardware"]["mic_mode"] == "push_to_talk"
+    assert res["state"]["hardware"]["ptt_active"] is False
+    assert session._mic_muted.is_set() is True
+
+    # PTT press unmutes mic
+    code, res = _http_json(
+        f"{base}/api/mirror/mic",
+        "POST",
+        {"enabled": True, "mode": "push_to_talk", "ptt_active": True},
+    )
+    assert code == 200
+    assert res["state"]["hardware"]["ptt_active"] is True
+    assert session._mic_muted.is_set() is False
+
+    # Simulate buffered PTT speech in audio_buffer + trailing frame in mic.audio_queue
+    real_asr._in_speech = True
+    real_asr.audio_buffer = np.ones(4000, dtype=np.float32) * 0.15
+    pcm_chunk = (np.ones(800, dtype=np.int16) * 3000).tobytes()
+    session.mic.audio_queue.put((pcm_chunk, time.time()))
+
+    # PTT release flushes non-destructively BEFORE wiping buffers and gates mic closed
+    code, res = _http_json(
+        f"{base}/api/mirror/mic",
+        "POST",
+        {"enabled": True, "mode": "push_to_talk", "ptt_active": False},
+    )
+    assert code == 200
+    assert res["state"]["hardware"]["ptt_active"] is False
+    assert session._mic_muted.is_set() is True
+    assert real_asr.model.calls == 1
+    assert real_asr.audio_buffer.size == 0
+    assert real_asr._in_speech is False
+    assert session.mic.audio_queue.empty()
+
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
+        _, st = _http_json(f"{base}/api/state")
+        if (st.get("active_concept") or "").lower() == "saturn":
+            break
+        time.sleep(0.02)
+    _, st = _http_json(f"{base}/api/state")
+    assert (st["active_concept"] or "").lower() == "saturn"
+    assert st["active_visual_id"] == "saturn"
+    assert st["plan"]["action"] == "CREATE"
+
+
+def test_hardware_audio_telemetry_in_state_and_sse(server_ctx):
+    base = server_ctx.base_url
+    session = server_ctx.session
+
+    session.asr = SimpleNamespace(
+        _in_speech=True,
+        audio_buffer=np.array([], dtype=np.float32),
+        _preroll_buffer=np.array([], dtype=np.float32),
+        silence_duration=0.0,
+        _speech_duration=0.0,
+        stop_transcribing=lambda: None,
+        get_audio_diagnostics=lambda: {
+            "rms": 0.0425,
+            "noise_floor": 0.0051,
+            "onset_threshold": 0.0153,
+            "in_speech": True,
+            "queue_depth": 1,
+            "rejected_hallucinations": 2,
+        },
+    )
+
+    code, state = _http_json(f"{base}/api/state")
+    assert code == 200
+    audio = state["hardware"]["audio"]
+    assert audio["rms"] == pytest.approx(0.0425)
+    assert audio["noise_floor"] == pytest.approx(0.0051)
+    assert audio["onset_threshold"] == pytest.approx(0.0153)
+    assert audio["in_speech"] is True
+    assert audio["mode"] == "continuous"
+    assert audio["rejected_hallucinations"] == 2
+
+    sse_req = urllib.request.Request(f"{base}/api/events", method="GET")
+    with urllib.request.urlopen(sse_req, timeout=5.0) as sse_resp:
+        assert sse_resp.status == 200
+        # Read initial snapshot and verify hardware.audio present
+        snap_lines: list[str] = []
+        for _ in range(6):
+            line = sse_resp.readline().decode("utf-8")
+            snap_lines.append(line)
+            if line in ("\n", "\r\n", ""):
+                break
+        assert any("event: snapshot" in l for l in snap_lines)
+        snap_data = json.loads(next(l for l in snap_lines if l.startswith("data:"))[5:].strip())
+        assert snap_data["hardware"]["audio"]["rms"] == pytest.approx(0.0425)
+
+        # Wait for periodic event: audio (~10 Hz)
+        deadline = time.monotonic() + 2.0
+        audio_evt = None
+        curr_event = None
+        while time.monotonic() < deadline:
+            line = sse_resp.readline().decode("utf-8").strip()
+            if line.startswith("event:"):
+                curr_event = line.split(":", 1)[1].strip()
+            elif line.startswith("data:") and curr_event == "audio":
+                audio_evt = json.loads(line.split(":", 1)[1].strip())
+                break
+        assert audio_evt is not None
+        assert audio_evt["rms"] == pytest.approx(0.0425)
+        assert audio_evt["noise_floor"] == pytest.approx(0.0051)
+        assert audio_evt["onset_threshold"] == pytest.approx(0.0153)
+        assert audio_evt["in_speech"] is True
+        assert audio_evt["mode"] == "continuous"
+        assert audio_evt["rejected_hallucinations"] == 2
+
+
+def test_wake_word_strips_sentence_punctuation_before_fast_processor(server_ctx):
+    base = server_ctx.base_url
+    session = server_ctx.session
+    session.fast_proc.start_processing(session.text_queue, session.nlp_queue, session.ui_queue)
+
+    code, res = _http_json(f"{base}/api/mirror/mic", "POST", {"enabled": True, "mode": "wake_word"})
+    assert code == 200
+    assert res["state"]["hardware"]["mic_mode"] == "wake_word"
+
+    session.text_queue.put({"text": "Mirror! Show me Saturn", "is_partial": False, "timestamp": time.time()})
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
+        _, st = _http_json(f"{base}/api/state")
+        if (st.get("active_concept") or "").lower() == "saturn":
+            break
+        time.sleep(0.02)
+    _, st = _http_json(f"{base}/api/state")
+    assert (st["active_concept"] or "").lower() == "saturn"
+    assert st["plan"]["action"] == "CREATE"
+    assert st["transcript"]["text"] == "Show me Saturn"
+    assert server_ctx.qwen.received == []
+
+
+def test_cors_preflight_and_all_endpoint_headers(server_ctx):
+    base = server_ctx.base_url
+    session = server_ctx.session
+    origin = "https://magic-mirror-loadingg.pages.dev"
+
+    session.push_frame(np.full((120, 160, 3), 110, dtype=np.uint8))
+
+    def _assert_cors(headers, expected_origin: str | None) -> None:
+        assert headers.get("Access-Control-Allow-Origin") == expected_origin
+        allow_methods = headers.get("Access-Control-Allow-Methods", "")
+        assert "GET" in allow_methods and "POST" in allow_methods and "OPTIONS" in allow_methods
+        assert headers.get("Access-Control-Allow-Private-Network") == "true"
+        assert headers.get("Vary") == "Origin"
+
+    # 1. OPTIONS preflight returns 204 with full CORS headers
+    opt_req = urllib.request.Request(
+        f"{base}/api/mirror/summon",
+        method="OPTIONS",
+        headers={"Origin": origin},
+    )
+    with urllib.request.urlopen(opt_req, timeout=5.0) as opt_resp:
+        assert opt_resp.status == 204
+        _assert_cors(opt_resp.headers, origin)
+
+    # 2. JSON, frame JPEG, MJPEG stream, and SSE stream all emit CORS headers
+    for ep in ("/api/health", "/api/state", "/api/video/frame.jpg", "/api/video/stream", "/api/events"):
+        req = urllib.request.Request(f"{base}{ep}", method="GET", headers={"Origin": origin})
+        with urllib.request.urlopen(req, timeout=5.0) as resp:
+            assert resp.status == 200
+            _assert_cors(resp.headers, origin)
+
+    # 3. Error responses (404 / 400) emit CORS headers too
+    err_req = urllib.request.Request(f"{base}/api/does-not-exist", method="GET", headers={"Origin": origin})
+    with pytest.raises(urllib.error.HTTPError) as exc_info:
+        urllib.request.urlopen(err_req, timeout=5.0)
+    assert exc_info.value.code == 404
+    _assert_cors(exc_info.value.headers, origin)
+
+    # 4. Disallowed origin omits Access-Control-Allow-Origin while keeping Vary: Origin
+    bad_req = urllib.request.Request(
+        f"{base}/api/health",
+        method="GET",
+        headers={"Origin": "https://evil.example.com"},
+    )
+    with urllib.request.urlopen(bad_req, timeout=5.0) as bad_resp:
+        assert bad_resp.status == 200
+        _assert_cors(bad_resp.headers, None)
+
+
 
 

@@ -1,6 +1,7 @@
 import type { MirrorAnchorMode, MirrorFeedStatus } from '../mirror/mirrorFeed.js';
 import type {
   AnchorType,
+  AudioGateTelemetry,
   BackendHardwareState,
   BackendNlpState,
   BackendPipelineEvent,
@@ -8,6 +9,7 @@ import type {
   BackendTimelineEntry,
   BackendTranscriptEvent,
   BackendVisionState,
+  ListeningMode,
   NormalizedVisionEvent,
   PipelineStepResult,
   TranscriptUpdate,
@@ -51,6 +53,7 @@ export class HudPanel {
   private visualIdEl!: HTMLElement;
   private anchorEl!: HTMLElement;
   private reasonEl!: HTMLElement;
+  private generationErrorEl!: HTMLElement;
   private confOverallBar!: HTMLElement;
   private confSemanticBar!: HTMLElement;
   private confReferenceBar!: HTMLElement;
@@ -76,6 +79,8 @@ export class HudPanel {
   private currentActiveConcept: string | null = null;
   private currentActiveVisualId: string | null = null;
   private lastVisionState: BackendVisionState | null = null;
+  private currentListeningMode: ListeningMode = 'continuous';
+  private hasTranscriptText = false;
 
   constructor(callbacks: HudPanelCallbacks) {
     this.callbacks = callbacks;
@@ -177,6 +182,7 @@ export class HudPanel {
         <span class="mono-label">Reason:</span>
         <span class="mono-text" data-testid="hud-reason">Ready for Whisper voice or Atlas summon.</span>
       </div>
+      <div class="hud-error-banner is-hidden" data-testid="hud-generation-error" role="alert"></div>
     `;
 
     this.transcriptTextEl = this.hudSectionEl.querySelector('[data-testid="hud-transcript"]') as HTMLElement;
@@ -189,6 +195,7 @@ export class HudPanel {
     this.visualIdEl = this.hudSectionEl.querySelector('[data-testid="hud-visual-id"]') as HTMLElement;
     this.anchorEl = this.hudSectionEl.querySelector('[data-testid="hud-anchor"]') as HTMLElement;
     this.reasonEl = this.hudSectionEl.querySelector('[data-testid="hud-reason"]') as HTMLElement;
+    this.generationErrorEl = this.hudSectionEl.querySelector('[data-testid="hud-generation-error"]') as HTMLElement;
 
     this.confOverallBar = this.hudSectionEl.querySelector('[data-role="bar-overall"]') as HTMLElement;
     this.confSemanticBar = this.hudSectionEl.querySelector('[data-role="bar-semantic"]') as HTMLElement;
@@ -316,14 +323,35 @@ export class HudPanel {
   updateTranscript(update: TranscriptUpdate | BackendTranscriptEvent): void {
     const text = update.text?.trim() ?? '';
     if (!text) {
-      this.transcriptTextEl.textContent = 'Listening via Whisper microphone…';
+      this.hasTranscriptText = false;
+      this.transcriptTextEl.textContent = this.getIdleTranscriptPrompt();
       this.transcriptBadgeEl.textContent = '[ready]';
       this.transcriptBadgeEl.classList.remove('is-partial');
       return;
     }
+    this.hasTranscriptText = true;
     this.transcriptTextEl.textContent = text;
     this.transcriptBadgeEl.textContent = update.is_partial ? '[partial]' : '[final]';
     this.transcriptBadgeEl.classList.toggle('is-partial', update.is_partial);
+  }
+
+  updateAudioTelemetry(telemetry: AudioGateTelemetry): void {
+    if (this.currentListeningMode !== telemetry.mode) {
+      this.currentListeningMode = telemetry.mode;
+      if (!this.hasTranscriptText) {
+        this.transcriptTextEl.textContent = this.getIdleTranscriptPrompt();
+      }
+    }
+  }
+
+  private getIdleTranscriptPrompt(): string {
+    if (this.currentListeningMode === 'wake_word') {
+      return 'Say "Mirror" followed by your command…';
+    }
+    if (this.currentListeningMode === 'push_to_talk') {
+      return 'Hold Space or "Hold to Speak" to talk…';
+    }
+    return 'Listening via Whisper microphone…';
   }
 
   updateVisionStatus(status: MirrorFeedStatus, event?: NormalizedVisionEvent): void {
@@ -360,6 +388,17 @@ export class HudPanel {
     }
   }
 
+  updateGenerationError(errorText?: string | null): void {
+    const cleaned = errorText?.trim() ?? '';
+    if (cleaned) {
+      this.generationErrorEl.textContent = cleaned;
+      this.generationErrorEl.classList.remove('is-hidden');
+    } else {
+      this.generationErrorEl.textContent = '';
+      this.generationErrorEl.classList.add('is-hidden');
+    }
+  }
+
   updateFromBackendSnapshot(snapshot: BackendStateSnapshot): void {
     this.updateTranscript(snapshot.transcript);
     this.currentActiveConcept = snapshot.active_concept?.trim() || null;
@@ -371,6 +410,7 @@ export class HudPanel {
       this.currentActiveConcept,
       this.currentActiveVisualId
     );
+    this.updateGenerationError(snapshot.generation_error);
     this.updateVisionFromBackend(snapshot.vision, snapshot.hardware);
     this.renderTimeline(snapshot.timeline ?? []);
   }
@@ -406,6 +446,14 @@ export class HudPanel {
       this.currentActiveConcept,
       this.currentActiveVisualId
     );
+
+    if (evt.generation_error !== undefined) {
+      this.updateGenerationError(evt.generation_error);
+    } else if (evt.plan.action === 'CREATE' && this.currentActiveConcept) {
+      this.updateGenerationError(null);
+    } else if (evt.plan.action === 'REMOVE') {
+      this.updateGenerationError(null);
+    }
 
     const fallbackConcept =
       evt.active_concept !== undefined && evt.plan.action !== 'REMOVE'

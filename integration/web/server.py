@@ -15,7 +15,7 @@ import socket
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, Iterable, Optional, Tuple
 from urllib.parse import unquote, urlsplit
 
 from integration.web.session import LiveMirrorSession
@@ -49,6 +49,73 @@ _STREAM_DISCONNECT_ERRORS = (
     OSError,
 )
 
+DEFAULT_CORS_ORIGINS: Tuple[str, ...] = (
+    "https://magic-mirror-loadingg.pages.dev",
+    "https://*.magic-mirror-loadingg.pages.dev",
+    "https://loadingg.xyz",
+    "https://www.loadingg.xyz",
+    "http://127.0.0.1:*",
+    "http://localhost:*",
+)
+
+_MAX_AUDIO_UPLOAD_BYTES = 10 * 1024 * 1024
+
+
+def _origin_matches_pattern(origin: str, pattern: str) -> bool:
+    orig = origin.strip().rstrip("/")
+    pat = pattern.strip().rstrip("/")
+    if not orig or not pat:
+        return False
+    if pat == "*":
+        return True
+    if orig.lower() == pat.lower():
+        return True
+
+    wildcard_port = False
+    if pat.endswith(":*"):
+        wildcard_port = True
+        pat = pat[:-2]
+
+    if "://" not in pat:
+        return False
+    pat_scheme, pat_netloc = pat.split("://", 1)
+    pat_host = pat_netloc.split("/", 1)[0].lower()
+    pat_port: Optional[int] = None
+    if ":" in pat_host and not pat_host.startswith("["):
+        host_part, port_str = pat_host.rsplit(":", 1)
+        if port_str.isdigit():
+            pat_host = host_part
+            pat_port = int(port_str)
+
+    try:
+        parsed = urlsplit(orig)
+    except ValueError:
+        return False
+
+    orig_scheme = (parsed.scheme or "").lower()
+    orig_host = (parsed.hostname or "").lower()
+    if not orig_scheme or not orig_host:
+        return False
+    if orig_scheme != pat_scheme.lower():
+        return False
+
+    try:
+        orig_port = parsed.port
+    except ValueError:
+        return False
+
+    if not wildcard_port and pat_port is not None and orig_port != pat_port:
+        return False
+    if not wildcard_port and pat_port is None and orig_port is not None:
+        default_port = 443 if orig_scheme == "https" else 80 if orig_scheme == "http" else None
+        if orig_port != default_port:
+            return False
+
+    if pat_host.startswith("*."):
+        suffix = pat_host[1:]  # ".example.com"
+        return orig_host.endswith(suffix) and len(orig_host) > len(suffix)
+    return orig_host == pat_host
+
 
 def _guess_mime(path: Path) -> str:
     ext = path.suffix.lower()
@@ -76,10 +143,16 @@ class MirrorHttpServer(ThreadingHTTPServer):
         session: LiveMirrorSession,
         static_dir: Optional[Path] = None,
         assets_dir: Optional[Path] = None,
+        cors_origins: Optional[Iterable[str]] = None,
     ) -> None:
         self.session = session
         self.static_dir = Path(static_dir) if static_dir is not None else _DEFAULT_STATIC_DIR
         self.assets_dir = Path(assets_dir) if assets_dir is not None else _DEFAULT_ASSETS_DIR
+        self.cors_origins: Tuple[str, ...] = (
+            tuple(o.strip() for o in cors_origins if isinstance(o, str) and o.strip())
+            if cors_origins is not None
+            else DEFAULT_CORS_ORIGINS
+        )
         super().__init__(server_address, MirrorRequestHandler)
 
 
@@ -97,6 +170,26 @@ class MirrorRequestHandler(BaseHTTPRequestHandler):
     # Response helpers
     # ------------------------------------------------------------------
 
+    def _resolve_cors_origin(self) -> Optional[str]:
+        origins = getattr(self.server, "cors_origins", DEFAULT_CORS_ORIGINS)
+        req_origin = self.headers.get("Origin")
+        if not req_origin or not req_origin.strip():
+            return "*"
+        cleaned = req_origin.strip()
+        for pattern in origins:
+            if _origin_matches_pattern(cleaned, pattern):
+                return cleaned
+        return None
+
+    def _send_cors_headers(self) -> None:
+        allow_origin = self._resolve_cors_origin()
+        if allow_origin is not None:
+            self.send_header("Access-Control-Allow-Origin", allow_origin)
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, Accept, Cache-Control")
+        self.send_header("Access-Control-Allow-Private-Network", "true")
+        self.send_header("Vary", "Origin")
+
     def _send_bytes(
         self,
         status_code: int,
@@ -110,6 +203,7 @@ class MirrorRequestHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", cache_control)
+            self._send_cors_headers()
             self.end_headers()
             self.wfile.write(body)
             self.wfile.flush()
@@ -139,6 +233,21 @@ class MirrorRequestHandler(BaseHTTPRequestHandler):
             raise ValueError("JSON body must be an object")
         return data
 
+    def _read_binary_body(self, max_bytes: int = _MAX_AUDIO_UPLOAD_BYTES) -> bytes:
+        length_hdr = self.headers.get("Content-Length", "").strip()
+        if not length_hdr:
+            raise ValueError("Missing Content-Length header")
+        try:
+            length = int(length_hdr)
+        except ValueError as exc:
+            raise ValueError("Invalid Content-Length header") from exc
+        if length <= 0 or length > max_bytes:
+            raise ValueError("Invalid Content-Length")
+        raw = self.rfile.read(length)
+        if len(raw) != length:
+            raise ValueError("Incomplete request body")
+        return raw
+
     # ------------------------------------------------------------------
     # HTTP Methods
     # ------------------------------------------------------------------
@@ -148,6 +257,7 @@ class MirrorRequestHandler(BaseHTTPRequestHandler):
             self.send_response(204)
             self.send_header("Allow", "GET, POST, OPTIONS")
             self.send_header("Content-Length", "0")
+            self._send_cors_headers()
             self.end_headers()
         except _STREAM_DISCONNECT_ERRORS:
             self.close_connection = True
@@ -188,6 +298,41 @@ class MirrorRequestHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         path = urlsplit(self.path).path
         session = self.server.session
+
+        if path == "/api/mirror/audio":
+            try:
+                wav_bytes = self._read_binary_body()
+            except ValueError as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)})
+                return
+
+            if not hasattr(session, "transcribe_audio_bytes"):
+                self._send_json(
+                    501,
+                    {"ok": False, "error": "Audio upload transcription is not available on this session"},
+                )
+                return
+
+            try:
+                result = session.transcribe_audio_bytes(wav_bytes)
+                if isinstance(result, dict):
+                    payload = dict(result)
+                    payload.setdefault("ok", True)
+                    if "state" not in payload:
+                        payload["state"] = session.get_state_snapshot()
+                else:
+                    payload = {
+                        "ok": True,
+                        "text": result if isinstance(result, str) else "",
+                        "state": session.get_state_snapshot(),
+                    }
+                self._send_json(200, payload)
+            except (ValueError, TypeError) as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)})
+            except Exception as exc:
+                logger.exception("Unhandled POST %s error", path)
+                self._send_json(500, {"ok": False, "error": str(exc)})
+            return
 
         try:
             body = self._read_json_body()
@@ -253,7 +398,15 @@ class MirrorRequestHandler(BaseHTTPRequestHandler):
                 if not isinstance(enabled, bool):
                     self._send_json(400, {"ok": False, "error": "'enabled' must be a boolean"})
                     return
-                state = session.set_mic_enabled(enabled)
+                mode = body.get("mode")
+                if mode is not None and not isinstance(mode, str):
+                    self._send_json(400, {"ok": False, "error": "'mode' must be a string"})
+                    return
+                ptt_active = body.get("ptt_active")
+                if ptt_active is not None and not isinstance(ptt_active, bool):
+                    self._send_json(400, {"ok": False, "error": "'ptt_active' must be a boolean"})
+                    return
+                state = session.set_mic_enabled(enabled, mode=mode, ptt_active=ptt_active)
                 self._send_json(200, {"ok": True, "state": state})
                 return
 
@@ -278,6 +431,7 @@ class MirrorRequestHandler(BaseHTTPRequestHandler):
             self.send_header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
             self.send_header("Pragma", "no-cache")
             self.send_header("Connection", "close")
+            self._send_cors_headers()
             self.end_headers()
 
             last_seq = -1
@@ -321,6 +475,7 @@ class MirrorRequestHandler(BaseHTTPRequestHandler):
             self.send_header("Cache-Control", "no-cache")
             self.send_header("Connection", "keep-alive")
             self.send_header("X-Accel-Buffering", "no")
+            self._send_cors_headers()
             self.end_headers()
 
             snap_json = json.dumps(

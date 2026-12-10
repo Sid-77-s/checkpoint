@@ -436,7 +436,10 @@ class InstantRepresentationEngine:
                     s = float(updates["scale"])
                     model.root.scale[:] = [s, s, s]
                 if "position" in updates and updates["position"] is not None:
-                    model.root.position[:] = updates["position"][:3]
+                    pos = updates["position"]
+                    pos_3 = [float(pos[0]), float(pos[1]), float(pos[2]) if len(pos) >= 3 else 0.0]
+                    model.root.position[:] = pos_3
+                    model.metadata["screen_position"] = pos_3
                 if "color" in updates and updates["color"] is not None:
                     for mesh in model.get_meshes():
                         mesh.material.diffuse_color = updates["color"]

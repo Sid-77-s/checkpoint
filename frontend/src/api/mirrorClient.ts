@@ -1,5 +1,6 @@
 import type {
   BackendAnchorMode,
+  BackendAudioDiagnostics,
   BackendControlResponse,
   BackendHardwareState,
   BackendHealthStatus,
@@ -7,20 +8,25 @@ import type {
   BackendStateSnapshot,
   BackendTranscriptEvent,
   BackendVisionState,
+  ListeningMode,
 } from '../types/mirror.js';
+import { normalizeBackendOrigin, resolveApiUrl } from './backendConfig.js';
 
 export interface MirrorClientCallbacks {
+  baseUrl?: string;
   onSnapshot?: (snapshot: BackendStateSnapshot) => void;
   onTranscript?: (event: BackendTranscriptEvent) => void;
   onPipeline?: (event: BackendPipelineEvent) => void;
   onVision?: (event: BackendVisionState) => void;
   onHardware?: (event: BackendHardwareState) => void;
+  onAudio?: (event: BackendAudioDiagnostics) => void;
   onConnectionChange?: (connected: boolean) => void;
   onError?: (error: Error) => void;
 }
 
 export class MirrorClient {
   private callbacks: MirrorClientCallbacks;
+  private baseUrl: string;
   private eventSource: EventSource | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private reconnectDelayMs = 500;
@@ -32,6 +38,11 @@ export class MirrorClient {
 
   constructor(callbacks: MirrorClientCallbacks = {}) {
     this.callbacks = callbacks;
+    this.baseUrl = normalizeBackendOrigin(callbacks.baseUrl) ?? '';
+  }
+
+  getBaseUrl(): string {
+    return this.baseUrl;
   }
 
   getLatestState(): BackendStateSnapshot | null {
@@ -62,7 +73,7 @@ export class MirrorClient {
   }
 
   async fetchState(): Promise<BackendStateSnapshot> {
-    const res = await fetch('/api/state', {
+    const res = await fetch(resolveApiUrl('/api/state', this.baseUrl), {
       method: 'GET',
       cache: 'no-store',
       headers: { Accept: 'application/json' },
@@ -76,7 +87,7 @@ export class MirrorClient {
   }
 
   async fetchHealth(): Promise<BackendHealthStatus> {
-    const res = await fetch('/api/health', {
+    const res = await fetch(resolveApiUrl('/api/health', this.baseUrl), {
       method: 'GET',
       cache: 'no-store',
       headers: { Accept: 'application/json' },
@@ -122,14 +133,62 @@ export class MirrorClient {
     return this.postControl('/api/mirror/camera', { enabled });
   }
 
-  async setMic(enabled: boolean): Promise<BackendControlResponse> {
-    return this.postControl('/api/mirror/mic', { enabled });
+  async setMic(
+    enabled: boolean,
+    mode?: ListeningMode,
+    pttActive?: boolean
+  ): Promise<BackendControlResponse> {
+    const payload: Record<string, unknown> = { enabled };
+    if (mode !== undefined) {
+      payload.mode = mode;
+    }
+    if (pttActive !== undefined) {
+      payload.ptt_active = pttActive;
+    }
+    return this.postControl('/api/mirror/mic', payload);
+  }
+
+  async uploadAudio(wavBytes: Uint8Array | ArrayBuffer): Promise<BackendControlResponse> {
+    const url = resolveApiUrl('/api/mirror/audio', this.baseUrl);
+    const bytes = wavBytes instanceof Uint8Array ? wavBytes : new Uint8Array(wavBytes);
+    const bodyCopy = new Uint8Array(bytes.byteLength);
+    bodyCopy.set(bytes);
+    const blob = new Blob([bodyCopy.buffer], { type: 'audio/wav' });
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'audio/wav',
+        Accept: 'application/json',
+      },
+      body: blob,
+    });
+
+    let data: BackendControlResponse;
+    try {
+      data = (await res.json()) as BackendControlResponse;
+    } catch {
+      throw new Error(`POST ${url} failed with HTTP ${res.status}`);
+    }
+
+    if (!res.ok || data.ok === false) {
+      throw new Error(data.error || `POST ${url} failed with HTTP ${res.status}`);
+    }
+
+    if (data.state) {
+      const nextSnapshot =
+        this.latestState && this.isStaleVision(data.state.vision, this.latestState.vision)
+          ? { ...data.state, vision: this.latestState.vision }
+          : data.state;
+      this.applySnapshot(nextSnapshot);
+    }
+    return data;
   }
 
   private async postControl(
-    url: string,
+    path: string,
     body: Record<string, unknown>
   ): Promise<BackendControlResponse> {
+    const url = resolveApiUrl(path, this.baseUrl);
     const res = await fetch(url, {
       method: 'POST',
       headers: {
@@ -167,7 +226,7 @@ export class MirrorClient {
       this.eventSource = null;
     }
 
-    const es = new EventSource('/api/events');
+    const es = new EventSource(resolveApiUrl('/api/events', this.baseUrl));
     this.eventSource = es;
 
     es.onopen = () => {
@@ -237,6 +296,10 @@ export class MirrorClient {
             plan: parsed.plan,
             active_concept: activeConcept,
             active_visual_id: activeVisualId,
+            generation_error:
+              parsed.generation_error !== undefined
+                ? parsed.generation_error
+                : this.latestState.generation_error,
             timeline: nextTimeline,
           };
         }
@@ -266,6 +329,20 @@ export class MirrorClient {
           this.latestState = { ...this.latestState, hardware: parsed };
         }
         this.callbacks.onHardware?.(parsed);
+      }
+    });
+
+    es.addEventListener('audio', (ev) => {
+      if (this.disposed) return;
+      const parsed = this.parseEventData<BackendAudioDiagnostics>(ev as MessageEvent<string>);
+      if (parsed) {
+        if (this.latestState) {
+          this.latestState = {
+            ...this.latestState,
+            hardware: { ...this.latestState.hardware, audio: parsed },
+          };
+        }
+        this.callbacks.onAudio?.(parsed);
       }
     });
 

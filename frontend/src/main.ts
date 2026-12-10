@@ -5,38 +5,44 @@ import '@fontsource/patrick-hand/400.css';
 import '@fontsource/jetbrains-mono/400.css';
 import './styles/doodle-theme.css';
 
-import { MirrorClient } from './api/mirrorClient.js';
 import {
-  formatConceptBadgeText,
-  MirrorFeed,
-  type MirrorAnchorMode,
-} from './mirror/mirrorFeed.js';
+  createRuntimeBridge,
+  type MirrorRuntimeBridge,
+} from './api/runtimeBridge.js';
+import { formatConceptBadgeText, type MirrorAnchorMode } from './mirror/mirrorFeed.js';
 import { VoiceInputController } from './nlp/voiceInput.js';
 import type {
   AssetManifest,
+  AudioGateTelemetry,
   BackendHardwareState,
   BackendStateSnapshot,
   CatalogModelEntry,
+  ListeningMode,
   MirrorTheme,
+  RuntimeEngineMode,
 } from './types/mirror.js';
 import { AppShell } from './ui/appShell.js';
 import { AtlasView } from './ui/atlasView.js';
 import { HudPanel } from './ui/hudPanel.js';
 
-function bootstrap(): void {
+async function bootstrap(): Promise<void> {
   const mountEl = document.getElementById('app');
   if (!mountEl) return;
 
   let currentTheme: MirrorTheme =
     document.body.dataset.theme === 'chalkboard' ? 'chalkboard' : 'daylight';
   let snapshotCount = 0;
-  let cameraActive = true;
-  let micActive = true;
+  let cameraActive = false;
+  let micActive = false;
+  let listeningMode: ListeningMode = 'continuous';
+  let pttActive = false;
+  let engineMode: RuntimeEngineMode = 'local';
   let cameraLabel = 'Connecting to Mirror…';
   let activeConcept: string | null = null;
   let connected = false;
+  let loadedCatalog: CatalogModelEntry[] = [];
 
-  let mirrorFeed: MirrorFeed | null = null;
+  let runtimeBridge: MirrorRuntimeBridge | null = null;
   let hudPanel: HudPanel | null = null;
   let atlasView: AtlasView | null = null;
 
@@ -45,8 +51,14 @@ function bootstrap(): void {
       appShell.setStageStatus('Connecting to Mirror…');
       return;
     }
-    const camTag = cameraActive ? cameraLabel : 'Camera Paused';
-    const micTag = micActive ? 'Whisper Mic On' : 'Mic Paused';
+    const camTag = cameraActive ? cameraLabel : engineMode === 'web' ? 'Camera Standby' : 'Camera Paused';
+    const micTag = micActive
+      ? listeningMode === 'wake_word'
+        ? 'Wake "Mirror" On'
+        : listeningMode === 'push_to_talk'
+          ? 'PTT Mic Ready'
+          : 'Whisper Mic On'
+      : 'Mic Paused';
     appShell.setStageStatus(`${camTag} · ${micTag}`);
     appShell.setCameraStatus(cameraActive);
   };
@@ -54,84 +66,48 @@ function bootstrap(): void {
   const applyHardwareState = (hardware: BackendHardwareState) => {
     cameraActive = Boolean(hardware.camera_active);
     micActive = Boolean(hardware.mic_active);
-    cameraLabel = hardware.camera_label || (cameraActive ? 'Live Camera' : 'Camera Paused');
+    if (hardware.mic_mode) {
+      listeningMode = hardware.mic_mode;
+      appShell.setListeningMode(listeningMode);
+    }
+    if (hardware.ptt_active !== undefined) {
+      pttActive = Boolean(hardware.ptt_active);
+    }
+    cameraLabel =
+      hardware.camera_label ||
+      (cameraActive ? 'Live Camera' : engineMode === 'web' ? 'Camera Standby' : 'Camera Paused');
     appShell.setCameraStatus(cameraActive);
-    voiceController.setBackendState(micActive, hardware.mic_label);
-    mirrorFeed?.updateFromBackend(undefined, hardware);
+    voiceController.setBackendState(micActive, hardware.mic_label, listeningMode, pttActive);
     updateStageStatusPill();
+  };
+
+  const applyAudioTelemetry = (telemetry: AudioGateTelemetry) => {
+    listeningMode = telemetry.mode;
+    appShell.updateAudioTelemetry(telemetry);
+    hudPanel?.updateAudioTelemetry(telemetry);
   };
 
   const applySnapshot = (snapshot: BackendStateSnapshot) => {
     connected = true;
     activeConcept = snapshot.active_concept ?? null;
     applyHardwareState(snapshot.hardware);
-    mirrorFeed?.updateFromBackend(snapshot.vision, snapshot.hardware);
-    mirrorFeed?.setActiveConcept(activeConcept);
     hudPanel?.updateFromBackendSnapshot(snapshot);
     updateStageStatusPill();
   };
 
   const voiceController = new VoiceInputController({
     onToggleRequested: (nextEnabled) => {
-      void mirrorClient.setMic(nextEnabled).catch(() => {
+      void runtimeBridge?.setMic(nextEnabled, listeningMode).catch(() => {
         updateStageStatusPill();
       });
     },
     onStatusChange: (status) => {
-      appShell.setVoiceStatus(status.listening, status.supported, status.label);
-    },
-  });
-
-  const mirrorClient = new MirrorClient({
-    onSnapshot: (snapshot) => {
-      applySnapshot(snapshot);
-    },
-    onTranscript: (event) => {
-      hudPanel?.updateTranscript(event);
-    },
-    onPipeline: (event) => {
-      if (event.active_concept !== undefined) {
-        activeConcept = event.active_concept?.trim() || null;
-      } else if (event.plan.action === 'REMOVE') {
-        activeConcept = null;
-      } else if (event.plan.action !== 'NONE') {
-        activeConcept = event.plan.concept ?? activeConcept;
-      }
-      mirrorFeed?.setActiveConcept(activeConcept);
-      hudPanel?.updateFromBackendPipeline(event);
-    },
-    onVision: (vision) => {
-      mirrorFeed?.updateFromBackend(vision, undefined);
-      hudPanel?.updateVisionFromBackend(vision, mirrorClient.getLatestState()?.hardware);
-    },
-    onHardware: (hardware) => {
-      applyHardwareState(hardware);
-      const latestVision = mirrorClient.getLatestState()?.vision;
-      if (latestVision) {
-        hudPanel?.updateVisionFromBackend(latestVision, hardware);
-      } else {
-        hudPanel?.updateVisionFromBackend(
-          {
-            frame_id: 0,
-            left_hand_gesture: 'none',
-            right_hand_gesture: 'none',
-            anchor_mode: mirrorFeed?.getAnchorMode() ?? 'auto',
-            anchor_locked: false,
-            pointing_spot: [0.68, 0.44],
-            visual_opportunity: { available: false },
-          },
-          hardware
-        );
-      }
-    },
-    onConnectionChange: (isConnected) => {
-      connected = isConnected;
-      updateStageStatusPill();
+      appShell.setVoiceStatus(status.listening, status.supported, status.label, status.mode);
     },
   });
 
   const takeSnapshot = async (): Promise<void> => {
-    if (!mirrorFeed || !hudPanel) return;
+    if (!runtimeBridge || !hudPanel) return;
     const rect = appShell.mirrorStageEl.getBoundingClientRect();
     const width = Math.max(640, Math.round(rect.width || 640));
     const height = Math.max(400, Math.round(rect.height || 400));
@@ -142,13 +118,13 @@ function bootstrap(): void {
     const ctx = composite.getContext('2d');
     if (!ctx) return;
 
-    await mirrorFeed.drawCompositeTo(ctx, width, height);
+    await runtimeBridge.drawCompositeTo(ctx, width, height);
 
     const dataUrl = composite.toDataURL('image/png');
     snapshotCount += 1;
     appShell.setSnapshotCount(snapshotCount);
 
-    const latestConcept = mirrorClient.getLatestState()?.active_concept ?? activeConcept;
+    const latestConcept = runtimeBridge.getLatestSnapshot()?.active_concept ?? activeConcept;
     const caption = latestConcept ? formatConceptBadgeText(latestConcept) : 'Magic Mirror';
     const now = new Date();
     const timestampLabel = now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
@@ -175,77 +151,95 @@ function bootstrap(): void {
       atlasView?.setVisible(view === 'atlas');
       if (view === 'mirror') {
         requestAnimationFrame(() => {
-          mirrorFeed?.resize();
-          mirrorFeed?.ensureStreaming();
+          runtimeBridge?.resize();
+          runtimeBridge?.ensureStreaming?.();
         });
       }
     },
     onToggleTheme: () => {
       currentTheme = currentTheme === 'daylight' ? 'chalkboard' : 'daylight';
       appShell.setTheme(currentTheme);
-      mirrorFeed?.setTheme(currentTheme);
+      runtimeBridge?.setTheme(currentTheme);
     },
     onVoiceClick: () => {
       voiceController.toggle();
     },
+    onSelectListeningMode: (mode) => {
+      listeningMode = mode;
+      pttActive = false;
+      void runtimeBridge?.setListeningMode(mode).catch(() => {
+        updateStageStatusPill();
+      });
+      updateStageStatusPill();
+    },
+    onPushToTalkChange: (active) => {
+      pttActive = active;
+      runtimeBridge?.setPushToTalkActive(active);
+    },
+    onOpenDeviceSettings: async () => {
+      if (!runtimeBridge) return [];
+      return runtimeBridge.listDevices();
+    },
+    onSelectDevices: (devices) => {
+      void runtimeBridge?.selectDevices(devices).catch((err) => {
+        const msg = err instanceof Error ? err.message : 'Unable to switch device.';
+        appShell.showToast(msg, 'warn');
+      });
+    },
     onToggleCamera: () => {
-      void mirrorClient.setCamera(!cameraActive).catch(() => {
+      void runtimeBridge?.setCamera(!cameraActive).catch(() => {
         updateStageStatusPill();
       });
     },
     onPointMode: () => {
-      mirrorFeed?.setAnchorMode('pointing');
-      void mirrorClient.setAnchor('pointing').catch(() => {
+      void runtimeBridge?.setAnchor('pointing').catch(() => {
         updateStageStatusPill();
       });
     },
     onReset3D: () => {
-      void mirrorClient.resetVisual().catch(() => {
+      void runtimeBridge?.resetVisual().catch(() => {
         updateStageStatusPill();
       });
     },
     onClear3D: () => {
-      void mirrorClient.clearVisual().catch(() => {
+      void runtimeBridge?.clearVisual().catch(() => {
         updateStageStatusPill();
       });
     },
     onSnapshot: () => {
       void takeSnapshot();
     },
+    onConnectBackend: (backendUrl) => {
+      const url = new URL(window.location.href);
+      url.searchParams.set('backend', backendUrl);
+      window.location.assign(url.toString());
+    },
+    onResetBackend: () => {
+      const url = new URL(window.location.href);
+      url.searchParams.set('backend', 'local');
+      window.location.assign(url.toString());
+    },
   });
   appShell.setTheme(currentTheme);
 
-  mirrorFeed = new MirrorFeed(appShell.mirrorStageEl, {
-    onPointSelect: (nx, ny) => {
-      void mirrorClient.setAnchor('pointing', nx, ny).catch(() => {
-        updateStageStatusPill();
-      });
-    },
-    onStatusChange: () => {
-      updateStageStatusPill();
-    },
-  });
-
   hudPanel = new HudPanel({
     onSelectAnchor: (mode: MirrorAnchorMode) => {
-      mirrorFeed?.setAnchorMode(mode);
-      void mirrorClient.setAnchor(mode).catch(() => {
+      void runtimeBridge?.setAnchor(mode).catch(() => {
         updateStageStatusPill();
       });
     },
     onQuickCommand: (cmd: string) => {
-      void mirrorClient.sendCommand(cmd).catch(() => {
+      void runtimeBridge?.sendCommand(cmd).catch(() => {
         updateStageStatusPill();
       });
     },
     onToggleWebcam: () => {
-      void mirrorClient.setCamera(!cameraActive).catch(() => {
+      void runtimeBridge?.setCamera(!cameraActive).catch(() => {
         updateStageStatusPill();
       });
     },
     onEnterPointMode: () => {
-      mirrorFeed?.setAnchorMode('pointing');
-      void mirrorClient.setAnchor('pointing').catch(() => {
+      void runtimeBridge?.setAnchor('pointing').catch(() => {
         updateStageStatusPill();
       });
     },
@@ -257,9 +251,9 @@ function bootstrap(): void {
       appShell.setView('mirror');
       atlasView?.setVisible(false);
       requestAnimationFrame(() => {
-        mirrorFeed?.resize();
-        mirrorFeed?.ensureStreaming();
-        void mirrorClient.summonConcept(entry.name, entry.uid).catch(() => {
+        runtimeBridge?.resize();
+        runtimeBridge?.ensureStreaming?.();
+        void runtimeBridge?.summonConcept(entry.name, entry.uid).catch(() => {
           updateStageStatusPill();
         });
       });
@@ -271,29 +265,134 @@ function bootstrap(): void {
   appShell.setVoiceStatus(
     initialVoiceStatus.listening,
     initialVoiceStatus.supported,
-    initialVoiceStatus.label
+    initialVoiceStatus.label,
+    initialVoiceStatus.mode
   );
   updateStageStatusPill();
 
-  mirrorClient.connect();
-
-  fetch('./assets/manifest.json')
+  const manifestPromise = fetch('./assets/manifest.json')
     .then((res) => {
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       return res.json() as Promise<AssetManifest>;
     })
     .then((manifest) => {
       const models = Array.isArray(manifest.models) ? manifest.models : [];
+      loadedCatalog = models;
       atlasView?.setManifest(manifest);
       appShell.setAtlasCount(models.length);
+      runtimeBridge?.setCatalog(models);
+      return models;
     })
-    .catch(() => {
-      // Keep running even if manifest is unavailable
-    });
+    .catch(() => [] as CatalogModelEntry[]);
+
+  let resolvedBackendOrigin = '';
+  let resolvedConfiguredOrigin: string | null = null;
+
+  runtimeBridge = await createRuntimeBridge({
+    stageEl: appShell.mirrorStageEl,
+    catalog: loadedCatalog,
+    theme: currentTheme,
+    callbacks: {
+      onBackendResolved: (resolved) => {
+        resolvedBackendOrigin = resolved.origin;
+        resolvedConfiguredOrigin = resolved.configuredOrigin;
+      },
+      onModeDetected: (mode) => {
+        engineMode = mode;
+        appShell.setRuntimeMode(mode);
+        appShell.setBackendConnectionInfo(
+          mode,
+          runtimeBridge?.getBackendOrigin?.() ?? resolvedBackendOrigin,
+          resolvedConfiguredOrigin
+        );
+        updateStageStatusPill();
+      },
+      onSnapshot: (snapshot) => {
+        applySnapshot(snapshot);
+      },
+      onTranscript: (event) => {
+        hudPanel?.updateTranscript(event);
+      },
+      onPipeline: (event) => {
+        if (event.active_concept !== undefined) {
+          activeConcept = event.active_concept?.trim() || null;
+        } else if (event.plan.action === 'REMOVE') {
+          activeConcept = null;
+        } else if (event.plan.action !== 'NONE') {
+          activeConcept = event.plan.concept ?? activeConcept;
+        }
+        hudPanel?.updateFromBackendPipeline(event);
+      },
+      onVision: (vision) => {
+        hudPanel?.updateVisionFromBackend(
+          vision,
+          runtimeBridge?.getLatestSnapshot()?.hardware
+        );
+      },
+      onHardware: (hardware) => {
+        applyHardwareState(hardware);
+        const latestVision = runtimeBridge?.getLatestSnapshot()?.vision;
+        if (latestVision) {
+          hudPanel?.updateVisionFromBackend(latestVision, hardware);
+        } else {
+          hudPanel?.updateVisionFromBackend(
+            {
+              frame_id: 0,
+              left_hand_gesture: 'none',
+              right_hand_gesture: 'none',
+              anchor_mode: 'auto',
+              anchor_locked: false,
+              pointing_spot: [0.68, 0.44],
+              visual_opportunity: { available: false },
+            },
+            hardware
+          );
+        }
+      },
+      onAudioTelemetry: (telemetry) => {
+        applyAudioTelemetry(telemetry);
+      },
+      onConnectionChange: (isConnected) => {
+        connected = isConnected;
+        updateStageStatusPill();
+      },
+      onToast: (message, level) => {
+        appShell.showToast(message, level);
+      },
+    },
+  });
+
+  if (loadedCatalog.length > 0) {
+    runtimeBridge.setCatalog(loadedCatalog);
+  } else {
+    void manifestPromise;
+  }
+
+  (window as unknown as { __mirrorBridge?: MirrorRuntimeBridge }).__mirrorBridge = runtimeBridge;
+  await runtimeBridge.start();
+
+  const handleResize = () => {
+    runtimeBridge?.resize();
+  };
+  const handleBeforeUnload = () => {
+    window.removeEventListener('resize', handleResize);
+    delete (window as unknown as { __mirrorBridge?: MirrorRuntimeBridge }).__mirrorBridge;
+    runtimeBridge?.destroy();
+    appShell.destroy();
+  };
+
+  window.addEventListener('resize', handleResize);
+  window.addEventListener('beforeunload', handleBeforeUnload, { once: true });
 }
 
 if (document.readyState === 'loading') {
-  document.addEventListener('DOMContentLoaded', bootstrap, { once: true });
+  document.addEventListener(
+    'DOMContentLoaded',
+    () => {
+      void bootstrap();
+    },
+    { once: true }
+  );
 } else {
-  bootstrap();
+  void bootstrap();
 }
