@@ -673,13 +673,13 @@ export class AppShell {
       this.backendConnectBtn.classList.add('is-active');
       this.backendStatusNoteEl.textContent = `Connected to ${fullLabel}`;
     } else {
-      this.runtimeModeBadgeEl.title = 'Web Edge Engine (Browser-only fallback)';
+      this.runtimeModeBadgeEl.title = 'Web Edge Engine (100% Online Browser Mode)';
       this.backendConnectLabelEl.textContent = 'Connect Backend';
       this.backendConnectBtn.title = 'Connect to a running mirror_server.py or Cloudflare tunnel URL';
       this.backendConnectBtn.classList.remove('is-active');
       this.backendStatusNoteEl.textContent = displayUrl
         ? `Unable to reach ${displayUrl}; running in Web Edge mode.`
-        : 'Running in browser Web Edge mode. Paste a tunnel URL to use the Python engine.';
+        : '100% Online Web Mode — Camera, Hand Tracking, Whisper WASM & 220 3D models run locally in your browser.';
     }
   }
 

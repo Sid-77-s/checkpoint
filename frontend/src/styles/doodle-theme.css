@@ -459,22 +459,24 @@ select {
   white-space: nowrap;
 }
 
-/* Visual Opportunity Bounding Box */
+/* Visual Opportunity Bounding Box (visually invisible by default for direct-on-hand 3D) */
 .opportunity-box {
   position: absolute;
   z-index: 3;
-  border: 2.5px dashed var(--opp-border);
+  border: 2.5px dashed transparent;
+  border-color: transparent;
+  background: transparent;
   border-radius: 10px;
   pointer-events: none;
-  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.15);
+  box-shadow: none;
 }
 
 body[data-theme='daylight'] .is-web-mode .opportunity-box {
-  border-color: #eab308;
+  border-color: transparent;
 }
 
 body[data-theme='chalkboard'] .is-web-mode .opportunity-box {
-  border-color: #fde047;
+  border-color: transparent;
 }
 
 .opportunity-badge {

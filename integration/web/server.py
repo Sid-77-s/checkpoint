@@ -32,6 +32,8 @@ _MIME_OVERRIDES = {
     ".mjs": "application/javascript; charset=utf-8",
     ".css": "text/css; charset=utf-8",
     ".json": "application/json; charset=utf-8",
+    ".wasm": "application/wasm",
+    ".task": "application/octet-stream",
     ".glb": "model/gltf-binary",
     ".woff2": "font/woff2",
     ".woff": "font/woff",

@@ -1,3 +1,4 @@
+import type { HandLandmarker, HandLandmarkerResult } from '@mediapipe/tasks-vision';
 import type {
   BackendAnchorMode,
   BackendHardwareState,
@@ -8,6 +9,37 @@ import type {
 } from '../types/mirror.js';
 
 export type WebAnchorMode = BackendAnchorMode;
+
+export const POINTING_RAY_DISTANCE = 0.18;
+const MEDIAPIPE_LOCAL_WASM_PATH = './assets/mediapipe/wasm';
+const MEDIAPIPE_LOCAL_MODEL_PATH = './assets/mediapipe/hand_landmarker.task';
+const MEDIAPIPE_CDN_WASM_PATH = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision/wasm';
+const MEDIAPIPE_CDN_MODEL_PATH =
+  'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/latest/hand_landmarker.task';
+
+export interface HandLandmarkPoint {
+  x: number;
+  y: number;
+  z?: number;
+}
+
+export interface HandednessCategory {
+  categoryName?: string;
+  displayName?: string;
+  score?: number;
+}
+
+export interface AnalyzedHandState {
+  detected: boolean;
+  isPointing: boolean;
+  palmCenter: [number, number] | null;
+  pointingTarget: [number, number] | null;
+  bboxWidth: number;
+  bboxHeight: number;
+  leftHandGesture: Gesture;
+  rightHandGesture: Gesture;
+  activeHand: 'Left' | 'Right' | null;
+}
 
 export interface WebVisionStatus {
   cameraActive: boolean;
@@ -59,6 +91,203 @@ function nowMs(): number {
     return performance.now();
   }
   return Date.now();
+}
+
+function normalizeHandednessLabel(
+  entry: ReadonlyArray<HandednessCategory> | HandednessCategory | string | undefined
+): 'Left' | 'Right' | null {
+  let raw = '';
+  if (typeof entry === 'string') {
+    raw = entry;
+  } else if (Array.isArray(entry)) {
+    raw = entry[0]?.categoryName ?? entry[0]?.displayName ?? '';
+  } else if (entry && typeof entry === 'object') {
+    const cat = entry as HandednessCategory;
+    raw = cat.categoryName ?? cat.displayName ?? '';
+  }
+  if (/left/i.test(raw)) return 'Left';
+  if (/right/i.test(raw)) return 'Right';
+  return null;
+}
+
+function computePalmCenter(landmarks: ReadonlyArray<HandLandmarkPoint>): [number, number] | null {
+  const indices = [0, 5, 9, 13, 17];
+  let sumX = 0;
+  let sumY = 0;
+  let count = 0;
+  for (const idx of indices) {
+    const lm = landmarks[idx];
+    if (lm && Number.isFinite(lm.x) && Number.isFinite(lm.y)) {
+      sumX += lm.x;
+      sumY += lm.y;
+      count += 1;
+    }
+  }
+  if (count === 0) return null;
+  return [clamp01(sumX / count), clamp01(sumY / count)];
+}
+
+function isHandPointing(landmarks: ReadonlyArray<HandLandmarkPoint>): boolean {
+  const wrist = landmarks[0];
+  const indexMcp = landmarks[5];
+  const indexTip = landmarks[8];
+  const middleTip = landmarks[12];
+  const ringTip = landmarks[16];
+  const pinkyTip = landmarks[20];
+  if (!wrist || !indexTip || !indexMcp) {
+    return false;
+  }
+  const idxExt = Math.hypot(wrist.x - indexTip.x, wrist.y - indexTip.y);
+  const idxBase = Math.hypot(wrist.x - indexMcp.x, wrist.y - indexMcp.y);
+  if (!(idxExt > idxBase * 1.3)) {
+    return false;
+  }
+  if (!middleTip || !ringTip || !pinkyTip) {
+    return true;
+  }
+  const midDist = Math.hypot(wrist.x - middleTip.x, wrist.y - middleTip.y);
+  const ringDist = Math.hypot(wrist.x - ringTip.x, wrist.y - ringTip.y);
+  const pinkyDist = Math.hypot(wrist.x - pinkyTip.x, wrist.y - pinkyTip.y);
+  return Math.max(midDist, ringDist, pinkyDist) < idxExt * 0.75;
+}
+
+function computePointingRayTarget(
+  landmarks: ReadonlyArray<HandLandmarkPoint>
+): [number, number] | null {
+  const mcp = landmarks[5];
+  const tip = landmarks[8];
+  if (!mcp || !tip) return null;
+  const dx = tip.x - mcp.x;
+  const dy = tip.y - mcp.y;
+  const mag = Math.hypot(dx, dy);
+  if (mag < 1e-6) return null;
+  const ux = dx / mag;
+  const uy = dy / mag;
+  const tx = Math.max(0.10, Math.min(0.90, tip.x + ux * POINTING_RAY_DISTANCE));
+  const ty = Math.max(0.10, Math.min(0.90, tip.y + uy * POINTING_RAY_DISTANCE));
+  return [tx, ty];
+}
+
+function computeHandBboxSize(landmarks: ReadonlyArray<HandLandmarkPoint>): [number, number] {
+  let minX = Infinity;
+  let maxX = -Infinity;
+  let minY = Infinity;
+  let maxY = -Infinity;
+  for (const lm of landmarks) {
+    if (!lm || !Number.isFinite(lm.x) || !Number.isFinite(lm.y)) continue;
+    if (lm.x < minX) minX = lm.x;
+    if (lm.x > maxX) maxX = lm.x;
+    if (lm.y < minY) minY = lm.y;
+    if (lm.y > maxY) maxY = lm.y;
+  }
+  if (!Number.isFinite(minX) || !Number.isFinite(minY)) {
+    return [0.24, 0.26];
+  }
+  const spanW = Math.max(0, maxX - minX);
+  const spanH = Math.max(0, maxY - minY);
+  const w = Math.max(0.16, Math.min(0.34, spanW > 0 ? spanW * 1.25 : 0.24));
+  const h = Math.max(0.16, Math.min(0.34, spanH > 0 ? spanH * 1.25 : 0.26));
+  return [w, h];
+}
+
+/**
+ * Pure landmark analyzer matching Python `VisualOpportunityDetector` parity.
+ * Deterministic for Node unit tests without WASM or DOM dependencies.
+ */
+export function analyzeHandLandmarks(
+  hands: ReadonlyArray<ReadonlyArray<HandLandmarkPoint>> | null | undefined,
+  handednesses?: ReadonlyArray<
+    ReadonlyArray<HandednessCategory> | HandednessCategory | string
+  > | null
+): AnalyzedHandState {
+  if (!hands || hands.length === 0) {
+    return {
+      detected: false,
+      isPointing: false,
+      palmCenter: null,
+      pointingTarget: null,
+      bboxWidth: 0.24,
+      bboxHeight: 0.26,
+      leftHandGesture: 'none',
+      rightHandGesture: 'none',
+      activeHand: null,
+    };
+  }
+
+  let leftHandGesture: Gesture = 'none';
+  let rightHandGesture: Gesture = 'none';
+
+  interface HandCandidate {
+    label: 'Left' | 'Right' | null;
+    isPointing: boolean;
+    palmCenter: [number, number] | null;
+    pointingTarget: [number, number] | null;
+    bboxWidth: number;
+    bboxHeight: number;
+    score: number;
+  }
+
+  let best: HandCandidate | null = null;
+
+  for (let i = 0; i < hands.length; i += 1) {
+    const landmarks = hands[i];
+    if (!landmarks || landmarks.length === 0) continue;
+
+    const label = normalizeHandednessLabel(handednesses?.[i]);
+    const palmCenter = computePalmCenter(landmarks);
+    const pointing = isHandPointing(landmarks);
+    const pointingTarget = pointing ? computePointingRayTarget(landmarks) : null;
+    const isPointingValid = pointing && pointingTarget !== null;
+    const [bboxWidth, bboxHeight] = computeHandBboxSize(landmarks);
+
+    const gesture: Gesture = isPointingValid ? 'pointing' : 'raised_hand';
+    if (label === 'Left') {
+      if (leftHandGesture !== 'pointing') leftHandGesture = gesture;
+    } else if (label === 'Right') {
+      if (rightHandGesture !== 'pointing') rightHandGesture = gesture;
+    } else if (rightHandGesture === 'none') {
+      rightHandGesture = gesture;
+    }
+
+    const score = (isPointingValid ? 2 : 0) + (label === 'Right' ? 1 : 0);
+    if (!best || score > best.score) {
+      best = {
+        label,
+        isPointing: isPointingValid,
+        palmCenter,
+        pointingTarget,
+        bboxWidth,
+        bboxHeight,
+        score,
+      };
+    }
+  }
+
+  if (!best) {
+    return {
+      detected: false,
+      isPointing: false,
+      palmCenter: null,
+      pointingTarget: null,
+      bboxWidth: 0.24,
+      bboxHeight: 0.26,
+      leftHandGesture: 'none',
+      rightHandGesture: 'none',
+      activeHand: null,
+    };
+  }
+
+  return {
+    detected: true,
+    isPointing: best.isPointing,
+    palmCenter: best.palmCenter,
+    pointingTarget: best.pointingTarget,
+    bboxWidth: best.bboxWidth,
+    bboxHeight: best.bboxHeight,
+    leftHandGesture,
+    rightHandGesture,
+    activeHand: best.label,
+  };
 }
 
 /**
@@ -149,6 +378,15 @@ export class WebVisionEngine {
   private lastAnalysisMs = 0;
   private motionCentroid: [number, number] | null = null;
   private motionStrength = 0;
+
+  private handLandmarker: HandLandmarker | null = null;
+  private handLandmarkerInitPromise: Promise<void> | null = null;
+  private handLandmarkerFailed = false;
+  private mpCanvas: HTMLCanvasElement | null = null;
+  private mpCtx: CanvasRenderingContext2D | null = null;
+  private lastMpMs = 0;
+  private lastMpTimestamp = 0;
+  private handState: AnalyzedHandState | null = null;
 
   private callbacks: WebVisionEngineCallbacks;
   private smoother: OpportunitySmoother;
@@ -291,8 +529,13 @@ export class WebVisionEngine {
       this.pointingSpot = [0.5, 0.72];
     }
 
-    this.leftHandGesture = mode === 'hand' ? 'raised_hand' : 'none';
-    this.rightHandGesture = mode === 'pointing' ? 'pointing' : 'none';
+    if (this.handState?.detected) {
+      this.leftHandGesture = this.handState.leftHandGesture;
+      this.rightHandGesture = this.handState.rightHandGesture;
+    } else {
+      this.leftHandGesture = mode === 'hand' ? 'raised_hand' : 'none';
+      this.rightHandGesture = mode === 'pointing' ? 'pointing' : 'none';
+    }
 
     const next = this.computeNextVisionState(nowMs() / 1000, true);
     this.latestVision = next;
@@ -406,6 +649,16 @@ export class WebVisionEngine {
     this.canvas.removeEventListener('pointerdown', this.handlePointerDown);
     this.canvas.removeEventListener('pointerup', this.handlePointerUp);
     this.stopStream();
+    if (this.handLandmarker) {
+      try {
+        this.handLandmarker.close();
+      } catch {
+        // Ignore MediaPipe cleanup errors
+      }
+      this.handLandmarker = null;
+    }
+    this.mpCanvas = null;
+    this.mpCtx = null;
     if (this.video) {
       this.video.srcObject = null;
       this.video = null;
@@ -477,6 +730,7 @@ export class WebVisionEngine {
         }
 
         this.emitHardwareState();
+        void this.ensureHandLandmarker();
         return true;
       } catch {
         this.stopStream();
@@ -513,6 +767,75 @@ export class WebVisionEngine {
     this.prevLuma = null;
     this.motionCentroid = null;
     this.motionStrength = 0;
+    this.handState = null;
+  }
+
+  private async ensureHandLandmarker(): Promise<void> {
+    if (this.disposed || !this.cameraActive || this.handLandmarker || this.handLandmarkerFailed) {
+      return;
+    }
+    if (this.handLandmarkerInitPromise) {
+      return this.handLandmarkerInitPromise;
+    }
+
+    this.handLandmarkerInitPromise = (async () => {
+      try {
+        const vision = await import('@mediapipe/tasks-vision');
+        const { FilesetResolver, HandLandmarker } = vision;
+        if (this.disposed || !this.cameraActive) return;
+
+        const attempts: Array<{
+          wasmPath: string;
+          modelPath: string;
+          delegate: 'GPU' | 'CPU';
+        }> = [
+          { wasmPath: MEDIAPIPE_LOCAL_WASM_PATH, modelPath: MEDIAPIPE_LOCAL_MODEL_PATH, delegate: 'GPU' },
+          { wasmPath: MEDIAPIPE_LOCAL_WASM_PATH, modelPath: MEDIAPIPE_LOCAL_MODEL_PATH, delegate: 'CPU' },
+          { wasmPath: MEDIAPIPE_CDN_WASM_PATH, modelPath: MEDIAPIPE_CDN_MODEL_PATH, delegate: 'GPU' },
+          { wasmPath: MEDIAPIPE_CDN_WASM_PATH, modelPath: MEDIAPIPE_CDN_MODEL_PATH, delegate: 'CPU' },
+        ];
+
+        for (const attempt of attempts) {
+          if (this.disposed || !this.cameraActive) return;
+          try {
+            const fileset = await FilesetResolver.forVisionTasks(attempt.wasmPath);
+            const landmarker = await HandLandmarker.createFromOptions(fileset, {
+              baseOptions: {
+                modelAssetPath: attempt.modelPath,
+                delegate: attempt.delegate,
+              },
+              runningMode: 'VIDEO',
+              numHands: 2,
+              minHandDetectionConfidence: 0.5,
+              minHandPresenceConfidence: 0.5,
+              minTrackingConfidence: 0.5,
+            });
+            if (this.disposed) {
+              try {
+                landmarker.close();
+              } catch {
+                // Ignore cleanup error
+              }
+              return;
+            }
+            this.handLandmarker = landmarker;
+            return;
+          } catch {
+            // Try next fallback attempt
+          }
+        }
+
+        this.handLandmarkerFailed = true;
+      } catch {
+        this.handLandmarkerFailed = true;
+      }
+    })();
+
+    try {
+      await this.handLandmarkerInitPromise;
+    } finally {
+      this.handLandmarkerInitPromise = null;
+    }
   }
 
   private emitHardwareState(): void {
@@ -531,12 +854,14 @@ export class WebVisionEngine {
     const tick = () => {
       if (this.disposed) return;
       const tMs = nowMs();
-      this.updateMotionTracking(tMs);
+      this.updateHandOrMotionTracking(tMs);
       this.renderCanvasFrame();
 
       const nextVision = this.computeNextVisionState(tMs / 1000, false);
       const changed =
         nextVision.anchor_mode !== this.latestVision.anchor_mode ||
+        nextVision.left_hand_gesture !== this.latestVision.left_hand_gesture ||
+        nextVision.right_hand_gesture !== this.latestVision.right_hand_gesture ||
         nextVision.visual_opportunity.available !== this.latestVision.visual_opportunity.available ||
         nextVision.visual_opportunity.type !== this.latestVision.visual_opportunity.type ||
         this.bboxDelta(nextVision.visual_opportunity.bbox, this.latestVision.visual_opportunity.bbox) > 0.0005;
@@ -564,6 +889,73 @@ export class WebVisionEngine {
       Math.abs(a[2] - b[2]),
       Math.abs(a[3] - b[3])
     );
+  }
+
+  private updateHandOrMotionTracking(tMs: number): void {
+    if (!this.video || !this.cameraActive || this.video.readyState < 2 || this.video.videoWidth <= 0) {
+      this.motionStrength = 0;
+      this.handState = null;
+      return;
+    }
+
+    if (this.handLandmarker) {
+      if (tMs - this.lastMpMs < 33) {
+        return;
+      }
+      this.lastMpMs = tMs;
+
+      const mpW = 384;
+      const mpH = Math.max(180, Math.round(384 * (this.cssHeight / Math.max(1, this.cssWidth))));
+
+      if (!this.mpCanvas && typeof document !== 'undefined') {
+        this.mpCanvas = document.createElement('canvas');
+        this.mpCanvas.width = mpW;
+        this.mpCanvas.height = mpH;
+        if (typeof this.mpCanvas.getContext === 'function') {
+          this.mpCtx = this.mpCanvas.getContext('2d');
+        }
+      }
+      if (this.mpCanvas && this.mpCtx) {
+        if (this.mpCanvas.width !== mpW || this.mpCanvas.height !== mpH) {
+          this.mpCanvas.width = mpW;
+          this.mpCanvas.height = mpH;
+        }
+        this.drawMirroredVideoCover(
+          this.mpCtx,
+          this.video,
+          this.video.videoWidth,
+          this.video.videoHeight,
+          mpW,
+          mpH
+        );
+        const timestampMs = Math.max(this.lastMpTimestamp + 1, Math.round(tMs));
+        this.lastMpTimestamp = timestampMs;
+        try {
+          const result: HandLandmarkerResult = this.handLandmarker.detectForVideo(
+            this.mpCanvas,
+            timestampMs
+          );
+          const analyzed = analyzeHandLandmarks(
+            result.landmarks,
+            result.handedness ?? result.handednesses
+          );
+          this.handState = analyzed;
+          if (analyzed.detected) {
+            this.leftHandGesture = analyzed.leftHandGesture;
+            this.rightHandGesture = analyzed.rightHandGesture;
+            this.motionStrength = 0;
+          } else {
+            this.leftHandGesture = this.anchorMode === 'hand' ? 'raised_hand' : 'none';
+            this.rightHandGesture = this.anchorMode === 'pointing' ? 'pointing' : 'none';
+          }
+          return;
+        } catch {
+          // Fall back silently to motion tracking on transient frame error
+        }
+      }
+    }
+
+    this.updateMotionTracking(tMs);
   }
 
   private updateMotionTracking(tMs: number): void {
@@ -660,6 +1052,16 @@ export class WebVisionEngine {
     }
 
     if (this.anchorMode === 'pointing') {
+      if (this.handState?.detected && this.handState.isPointing && this.handState.pointingTarget) {
+        const [px, py] = this.handState.pointingTarget;
+        return {
+          available: true,
+          type: 'pointing_target',
+          bbox: makeCenteredBbox(px, py, this.handState.bboxWidth, this.handState.bboxHeight),
+          center: [px, py],
+          region_label: 'POINTING_TARGET',
+        };
+      }
       const [px, py] = this.pointingSpot;
       return {
         available: true,
@@ -682,17 +1084,44 @@ export class WebVisionEngine {
     }
 
     if (this.anchorMode === 'hand') {
-      const [hx, hy] = this.motionCentroid ?? [0.34, 0.54];
+      const livePalm = this.handState?.detected ? this.handState.palmCenter : null;
+      const [hx, hy] = livePalm ?? this.motionCentroid ?? [0.34, 0.54];
+      const w = livePalm && this.handState ? this.handState.bboxWidth : 0.24;
+      const h = livePalm && this.handState ? this.handState.bboxHeight : 0.28;
       return {
         available: true,
         type: 'on_hand',
-        bbox: makeCenteredBbox(hx, hy, 0.24, 0.28),
+        bbox: makeCenteredBbox(hx, hy, w, h),
         center: [hx, hy],
         region_label: 'ON_HAND',
       };
     }
 
-    // 'auto' mode: follow strong hand/motion centroid when active, else center-weighted zone
+    // 'auto' mode: follow live MediaPipe hand (pointing ray > palm center) even when still,
+    // else strong motion centroid, else center-weighted zone.
+    if (this.handState?.detected) {
+      if (this.handState.isPointing && this.handState.pointingTarget) {
+        const [px, py] = this.handState.pointingTarget;
+        return {
+          available: true,
+          type: 'pointing_target',
+          bbox: makeCenteredBbox(px, py, this.handState.bboxWidth, this.handState.bboxHeight),
+          center: [px, py],
+          region_label: 'POINTING_TARGET',
+        };
+      }
+      if (this.handState.palmCenter) {
+        const [hx, hy] = this.handState.palmCenter;
+        return {
+          available: true,
+          type: 'on_hand',
+          bbox: makeCenteredBbox(hx, hy, this.handState.bboxWidth, this.handState.bboxHeight),
+          center: [hx, hy],
+          region_label: 'ON_HAND',
+        };
+      }
+    }
+
     if (this.motionCentroid && this.motionStrength >= 0.25) {
       const [mx, my] = this.motionCentroid;
       return {

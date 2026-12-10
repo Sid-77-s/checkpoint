@@ -111,7 +111,8 @@ Write-Step "Verifying Cloudflare Pages distribution invariants in frontend/dist"
 $RequiredFiles = @(
     (Join-Path $DistDir '_headers'),
     (Join-Path $DistDir 'index.html'),
-    (Join-Path (Join-Path $DistDir 'assets') 'manifest.json')
+    (Join-Path (Join-Path $DistDir 'assets') 'manifest.json'),
+    (Join-Path (Join-Path (Join-Path $DistDir 'assets') 'mediapipe') 'hand_landmarker.task')
 )
 
 foreach ($reqFile in $RequiredFiles) {
@@ -120,6 +121,16 @@ foreach ($reqFile in $RequiredFiles) {
     }
     Write-Host "  [OK] Found $reqFile" -ForegroundColor Green
 }
+
+$MediaPipeWasmDir = Join-Path (Join-Path (Join-Path $DistDir 'assets') 'mediapipe') 'wasm'
+if (-not (Test-Path -LiteralPath $MediaPipeWasmDir -PathType Container)) {
+    throw "Required MediaPipe WASM directory missing: $MediaPipeWasmDir"
+}
+$MediaPipeWasmFiles = @(Get-ChildItem -LiteralPath $MediaPipeWasmDir -Filter '*.wasm' -File)
+if ($MediaPipeWasmFiles.Count -eq 0) {
+    throw "No MediaPipe .wasm files found in $MediaPipeWasmDir"
+}
+Write-Host "  [OK] Verified $($MediaPipeWasmFiles.Count) MediaPipe .wasm file(s) in $MediaPipeWasmDir" -ForegroundColor Green
 
 $ModelsDir = Join-Path (Join-Path $DistDir 'assets') 'models'
 if (-not (Test-Path -LiteralPath $ModelsDir -PathType Container)) {

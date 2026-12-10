@@ -46,6 +46,7 @@ logger = logging.getLogger(__name__)
 
 _C_BORDER = (0, 220, 220)
 _C_LABEL = (0, 220, 220)
+_C_LABEL_NEUTRAL = (240, 240, 240)
 _C_SHADOW = (10, 10, 10)
 _FONT = cv2.FONT_HERSHEY_SIMPLEX
 _FS_LABEL = 0.52
@@ -254,10 +255,12 @@ def render_box_and_asset(
     border_color: Tuple[int, int, int] = _C_BORDER,
     thickness: int = 2,
     dash_length: int = 15,
+    show_box: bool = False,
 ) -> None:
     """
-    Renders the visual opportunity box with 3D model or proportional 2D image
-    (supporting 2D grayscale, 1-channel, BGR, and BGRA), dashed border, and badge.
+    Renders the visual opportunity with 3D model or proportional 2D image
+    (supporting 2D grayscale, 1-channel, BGR, and BGRA), concept badge, and
+    optional dashed border (when show_box=True).
     """
     if frame is None or frame.size == 0:
         return
@@ -322,7 +325,8 @@ def render_box_and_asset(
                     else:
                         frame[ry1:ry2, rx1:rx2] = roi[:, :, :3]
 
-    _draw_dashed_rect(frame, (x1, y1), (x2, y2), border_color, thickness=thickness, dash_length=dash_length)
+    if show_box:
+        _draw_dashed_rect(frame, (x1, y1), (x2, y2), border_color, thickness=thickness, dash_length=dash_length)
 
     display_concept = format_concept_label(concept_label)
     clipped_label = clip_text_to_width(display_concept, max(30, box_w - 12), scale=_FS_LABEL, thickness=_FT)
@@ -339,14 +343,18 @@ def render_box_and_asset(
         badge_y1, badge_y2 = y1, min(h, y1 + badge_h)
 
     if badge_y2 > badge_y1 and badge_x2 > badge_x1:
-        bg_sub = frame[badge_y1:badge_y2, badge_x1:badge_x2]
-        frame[badge_y1:badge_y2, badge_x1:badge_x2] = (bg_sub * 0.25).astype(frame.dtype)
+        if show_box:
+            bg_sub = frame[badge_y1:badge_y2, badge_x1:badge_x2]
+            frame[badge_y1:badge_y2, badge_x1:badge_x2] = (bg_sub * 0.25).astype(frame.dtype)
+        else:
+            cv2.rectangle(frame, (badge_x1, badge_y1), (badge_x2, badge_y2), (20, 20, 20), -1)
         cv2.rectangle(frame, (badge_x1, badge_y1), (badge_x2, badge_y2), (60, 60, 60), 1)
 
     text_x = badge_x1 + badge_pad_x
     text_y = badge_y2 - badge_pad_y - baseline // 2
+    label_color = _C_LABEL if show_box else _C_LABEL_NEUTRAL
     cv2.putText(frame, clipped_label, (text_x + 1, text_y + 1), _FONT, _FS_LABEL, _C_SHADOW, _FT + 1, _LT)
-    cv2.putText(frame, clipped_label, (text_x, text_y), _FONT, _FS_LABEL, _C_LABEL, _FT, _LT)
+    cv2.putText(frame, clipped_label, (text_x, text_y), _FONT, _FS_LABEL, label_color, _FT, _LT)
 
 
 __all__ = [

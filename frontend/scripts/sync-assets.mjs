@@ -3,6 +3,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const EXPECTED_MODEL_COUNT = 220;
+const MAX_CLOUDFLARE_FILE_BYTES = 26214400; // 25 MiB (25 * 1024 * 1024)
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -12,10 +13,21 @@ const repoRoot = path.resolve(frontendDir, '..');
 const sourceAssetsDir = path.join(repoRoot, 'assets');
 const sourceManifest = path.join(sourceAssetsDir, 'manifest.json');
 const sourceModelsDir = path.join(sourceAssetsDir, 'models');
+const sourceMediaPipeTask = path.join(sourceAssetsDir, 'mediapipe', 'hand_landmarker.task');
+const sourceMediaPipeWasmDir = path.join(
+  frontendDir,
+  'node_modules',
+  '@mediapipe',
+  'tasks-vision',
+  'wasm'
+);
 
 const targetAssetsDir = path.join(frontendDir, 'public', 'assets');
 const targetManifest = path.join(targetAssetsDir, 'manifest.json');
 const targetModelsDir = path.join(targetAssetsDir, 'models');
+const targetMediaPipeDir = path.join(targetAssetsDir, 'mediapipe');
+const targetMediaPipeTask = path.join(targetMediaPipeDir, 'hand_landmarker.task');
+const targetMediaPipeWasmDir = path.join(targetMediaPipeDir, 'wasm');
 
 function copyGlbFiles(srcDir, dstDir) {
   let count = 0;
@@ -105,6 +117,55 @@ function validateSyncedAssets(manifestPath, modelsDir) {
   };
 }
 
+function syncMediaPipeAssets() {
+  if (!fs.existsSync(sourceMediaPipeTask)) {
+    throw new Error(`Missing MediaPipe HandLandmarker model: ${sourceMediaPipeTask}`);
+  }
+  const taskSize = fs.statSync(sourceMediaPipeTask).size;
+  if (taskSize <= 0 || taskSize >= MAX_CLOUDFLARE_FILE_BYTES) {
+    throw new Error(
+      `Invalid hand_landmarker.task size (${taskSize} bytes; must be > 0 and < ${MAX_CLOUDFLARE_FILE_BYTES})`
+    );
+  }
+
+  if (!fs.existsSync(sourceMediaPipeWasmDir)) {
+    throw new Error(`Missing @mediapipe/tasks-vision wasm directory: ${sourceMediaPipeWasmDir}`);
+  }
+
+  fs.mkdirSync(targetMediaPipeWasmDir, { recursive: true });
+  fs.copyFileSync(sourceMediaPipeTask, targetMediaPipeTask);
+
+  let wasmFiles = 0;
+  let totalBytes = taskSize;
+  const entries = fs.readdirSync(sourceMediaPipeWasmDir, { withFileTypes: true });
+  for (const entry of entries) {
+    if (!entry.isFile()) continue;
+    const srcPath = path.join(sourceMediaPipeWasmDir, entry.name);
+    const dstPath = path.join(targetMediaPipeWasmDir, entry.name);
+    const size = fs.statSync(srcPath).size;
+    if (size >= MAX_CLOUDFLARE_FILE_BYTES) {
+      throw new Error(
+        `MediaPipe asset exceeds Cloudflare 25 MiB limit (${size} bytes): ${srcPath}`
+      );
+    }
+    fs.copyFileSync(srcPath, dstPath);
+    totalBytes += size;
+    if (entry.name.toLowerCase().endsWith('.wasm')) {
+      wasmFiles += 1;
+    }
+  }
+
+  if (wasmFiles === 0) {
+    throw new Error(`No .wasm files found in ${sourceMediaPipeWasmDir}`);
+  }
+
+  return {
+    wasmFiles,
+    taskBytes: taskSize,
+    totalBytes,
+  };
+}
+
 function main() {
   if (!fs.existsSync(sourceManifest)) {
     throw new Error(`Missing source manifest: ${sourceManifest}`);
@@ -122,10 +183,14 @@ function main() {
     targetManifest,
     targetModelsDir
   );
+  const mp = syncMediaPipeAssets();
 
   console.log(
-    `[sync-assets] Synced & validated manifest (${manifestCount} entries, ${validatedCount} glTF v2 verified) and ${count} .glb models (${(
+    `[sync-assets] Synced & validated manifest (${manifestCount} entries, ${validatedCount} glTF v2 verified), ${count} .glb models (${(
       bytes /
+      (1024 * 1024)
+    ).toFixed(2)} MB), and MediaPipe (${mp.wasmFiles} .wasm + hand_landmarker.task ${(
+      mp.totalBytes /
       (1024 * 1024)
     ).toFixed(2)} MB) -> ${path.relative(frontendDir, targetAssetsDir)}`
   );

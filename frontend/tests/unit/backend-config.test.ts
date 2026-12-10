@@ -459,6 +459,50 @@ describe('Backend Origin Config, Health Probing & Cross-Origin Stream Safety', (
     assert.ok(lRes.health);
   });
 
+  it('resolveBackendConnection clears stale unreachable localStorage URL and returns configuredOrigin: null unless ?backend= is explicit', async () => {
+    const storage = new MemoryStorage();
+    storage.setItem(BACKEND_URL_STORAGE_KEY, 'https://dead-tunnel.trycloudflare.com');
+
+    (globalThis as Record<string, unknown>).fetch = async (url: string) => {
+      if (url.startsWith('https://dead-tunnel.trycloudflare.com') || url.startsWith('https://explicit-dead.trycloudflare.com')) {
+        throw new Error('ECONNREFUSED');
+      }
+      // Simulate static host SPA HTML fallback for /api/health and /runtime-config.json
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: () => 'text/html; charset=utf-8' },
+        json: async () => {
+          throw new SyntaxError('Unexpected token <');
+        },
+      };
+    };
+
+    const res = await resolveBackendConnection({
+      search: '',
+      hostname: 'magic-mirror-loadingg.pages.dev',
+      currentOrigin: 'https://magic-mirror-loadingg.pages.dev',
+      storage,
+    });
+    assert.equal(storage.getItem(BACKEND_URL_STORAGE_KEY), null);
+    assert.equal(res.source, 'none');
+    assert.equal(res.origin, '');
+    assert.equal(res.health, null);
+    assert.equal(res.configuredOrigin, null);
+
+    // Explicit ?backend= query param still surfaces configuredOrigin even when unreachable
+    const explicitRes = await resolveBackendConnection({
+      search: '?backend=https://explicit-dead.trycloudflare.com/',
+      hostname: 'magic-mirror-loadingg.pages.dev',
+      currentOrigin: 'https://magic-mirror-loadingg.pages.dev',
+      storage,
+    });
+    assert.equal(explicitRes.source, 'query');
+    assert.equal(explicitRes.origin, 'https://explicit-dead.trycloudflare.com');
+    assert.equal(explicitRes.health, null);
+    assert.equal(explicitRes.configuredOrigin, 'https://explicit-dead.trycloudflare.com');
+  });
+
   it('fetchRuntimeConfig returns null on text/html or 404', async () => {
     (globalThis as Record<string, unknown>).fetch = async () => ({
       ok: true,
@@ -541,7 +585,7 @@ describe('Backend Origin Config, Health Probing & Cross-Origin Stream Safety', (
     assert.equal(resp.text, 'Show me Saturn');
   });
 
-  it('MirrorFeed aligns .opportunity-box against object-fit: contain rendered image bounds inside .mirror-stage', () => {
+  it('MirrorFeed keeps .opportunity-box hidden by default while updating badge, and aligns when showOpportunityBox is enabled', () => {
     const container = new MockElement('div');
     container.setBoundingRect({ left: 0, top: 0, width: 800, height: 500 });
     const feed = new MirrorFeed(container as unknown as HTMLElement);
@@ -569,8 +613,19 @@ describe('Backend Origin Config, Health Probing & Cross-Origin Stream Safety', (
     });
 
     const oppBox = container.querySelector('.opportunity-box');
+    const oppBadge = container.querySelector('[data-testid="opportunity-badge"]');
     assert.ok(oppBox);
+    assert.ok(oppBadge);
+    // Default showOpportunityBox=false keeps .opportunity-box hidden while badge updates
+    assert.equal(oppBox.classList.contains('is-hidden'), true);
+    assert.equal(oppBox.getAttribute('aria-hidden'), 'true');
+    assert.equal(oppBadge.classList.contains('is-hidden'), false);
+    assert.equal(oppBadge.textContent, 'Saturn');
+
+    // Opt-in showOpportunityBox=true aligns .opportunity-box against object-fit: contain bounds
+    feed.setOpportunityBoxVisible(true);
     assert.equal(oppBox.classList.contains('is-hidden'), false);
+    assert.equal(oppBox.getAttribute('aria-hidden'), 'false');
 
     // 640x480 inside 800x500 with object-fit: contain -> scale = 500/480, drawnW = 666.67, offsetX = 66.67
     const drawnW = (640 * 500) / 480;
@@ -581,6 +636,36 @@ describe('Backend Origin Config, Health Probing & Cross-Origin Stream Safety', (
     assert.equal(oppBox.style.height, '300px');
 
     feed.destroy();
+
+    // Constructor opt-in { showOpportunityBox: true } also reveals & aligns .opportunity-box
+    const optInContainer = new MockElement('div');
+    optInContainer.setBoundingRect({ left: 0, top: 0, width: 800, height: 500 });
+    const optInFeed = new MirrorFeed(optInContainer as unknown as HTMLElement, { showOpportunityBox: true });
+    const optInImg = optInFeed.img as unknown as MockElement;
+    optInImg.setBoundingRect({ left: 0, top: 0, width: 800, height: 500 });
+    optInImg.naturalWidth = 640;
+    optInImg.naturalHeight = 480;
+    optInImg.emit('load');
+    optInFeed.setActiveConcept('saturn');
+    optInFeed.updateFromBackend({
+      frame_id: 11,
+      left_hand_gesture: 'none',
+      right_hand_gesture: 'none',
+      anchor_mode: 'auto',
+      anchor_locked: false,
+      pointing_spot: [0.5, 0.5],
+      visual_opportunity: {
+        available: true,
+        type: 'in_front_of_person',
+        bbox: [0.25, 0.2, 0.75, 0.8],
+        center: [0.5, 0.5],
+        region_label: 'WORLD',
+      },
+    });
+    const optInBox = optInContainer.querySelector('.opportunity-box');
+    assert.ok(optInBox);
+    assert.equal(optInBox.classList.contains('is-hidden'), false);
+    optInFeed.destroy();
   });
 
   it('HudPanel displays generation_error banner when non-empty and hides it when cleared', () => {

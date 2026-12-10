@@ -1089,7 +1089,13 @@ export class BrowserWebBridge implements MirrorRuntimeBridge {
     const activeVisualId = activeVisual?.visual_id ?? null;
 
     this.visionEngine?.setActiveConcept(activeConcept);
+    const explicitHandAnchor = Boolean(
+      result.nlpEvent?.relationships.some(
+        (r) => r.predicate === 'anchored_on' && r.object === 'hand'
+      )
+    );
     if (
+      explicitHandAnchor &&
       (plan.action === 'CREATE' || plan.action === 'MOVE') &&
       plan.spatial?.anchored &&
       plan.spatial.anchor_type === 'hand' &&

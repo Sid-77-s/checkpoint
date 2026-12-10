@@ -21,6 +21,7 @@ export interface MirrorFeedStatus {
 
 export interface MirrorFeedCallbacks {
   baseUrl?: string;
+  showOpportunityBox?: boolean;
   onPointSelect?: (nx: number, ny: number) => void;
   onStatusChange?: (status: MirrorFeedStatus) => void;
 }
@@ -51,6 +52,7 @@ export class MirrorFeed {
   private activeConcept: string | null = null;
   private latestVision: BackendVisionState | null = null;
   private theme: MirrorTheme = 'daylight';
+  private showOpportunityBox = false;
   private callbacks: MirrorFeedCallbacks;
 
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -94,6 +96,7 @@ export class MirrorFeed {
     this.container = container;
     this.callbacks = callbacks;
     this.baseUrl = normalizeBackendOrigin(callbacks.baseUrl) ?? '';
+    this.showOpportunityBox = Boolean(callbacks.showOpportunityBox);
 
     this.img = document.createElement('img');
     this.img.className = 'mirror-feed-stream';
@@ -117,6 +120,7 @@ export class MirrorFeed {
 
     this.opportunityBoxEl = document.createElement('div');
     this.opportunityBoxEl.className = 'opportunity-box is-hidden';
+    this.opportunityBoxEl.setAttribute('aria-hidden', 'true');
 
     this.opportunityBadgeEl = document.createElement('div');
     this.opportunityBadgeEl.className = 'opportunity-badge is-hidden';
@@ -139,6 +143,11 @@ export class MirrorFeed {
 
   setTheme(theme: MirrorTheme): void {
     this.theme = theme;
+  }
+
+  setOpportunityBoxVisible(visible: boolean): void {
+    this.showOpportunityBox = Boolean(visible);
+    this.updateOpportunityBox();
   }
 
   getStatus(): MirrorFeedStatus {
@@ -417,15 +426,23 @@ export class MirrorFeed {
   }
 
   private updateOpportunityBox(): void {
+    if (!this.showOpportunityBox) {
+      this.opportunityBoxEl.classList.add('is-hidden');
+      this.opportunityBoxEl.setAttribute('aria-hidden', 'true');
+      return;
+    }
+
     const opp = this.latestVision?.visual_opportunity;
     if (!this.activeConcept || !opp?.available || !opp.bbox || opp.bbox.length !== 4) {
       this.opportunityBoxEl.classList.add('is-hidden');
+      this.opportunityBoxEl.setAttribute('aria-hidden', 'true');
       return;
     }
 
     const bounds = this.getRenderedImageBounds();
     if (!bounds) {
       this.opportunityBoxEl.classList.add('is-hidden');
+      this.opportunityBoxEl.setAttribute('aria-hidden', 'true');
       return;
     }
 
@@ -445,6 +462,7 @@ export class MirrorFeed {
     this.opportunityBoxEl.style.width = `${width}px`;
     this.opportunityBoxEl.style.height = `${height}px`;
     this.opportunityBoxEl.classList.remove('is-hidden');
+    this.opportunityBoxEl.setAttribute('aria-hidden', 'false');
   }
 
   private mapClientToNormalized(clientX: number, clientY: number): [number, number] | null {

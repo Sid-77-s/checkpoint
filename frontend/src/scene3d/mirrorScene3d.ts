@@ -198,7 +198,6 @@ export class MirrorScene3D {
   private activeAnimation: AnimationInfo | null = null;
   private activeIsSteelBall = false;
   private liveOpportunity: BackendVisualOpportunity | null = null;
-  private liveAnchorMode: SceneAnchorMode = 'auto';
   private theme: MirrorTheme = 'daylight';
   private interactionMode: InteractionMode = 'interact3d';
   private isUserOrbiting = false;
@@ -209,6 +208,7 @@ export class MirrorScene3D {
   private rafId: number | null = null;
   private resizeObserver: ResizeObserver | null = null;
   private startPerfMs = nowPerfMs();
+  private showOpportunityBox = false;
 
   private onPointingSpotSelected?: (nx: number, ny: number) => void;
   private pointerDownPos: { x: number; y: number } | null = null;
@@ -219,30 +219,32 @@ export class MirrorScene3D {
       catalog?: CatalogModelEntry[];
       onPointingSpotSelected?: (nx: number, ny: number) => void;
       loadGltfFn?: (url: string) => Promise<THREE.Object3D>;
+      showOpportunityBox?: boolean;
     } = {}
   ) {
     this.container = container;
     this.onPointingSpotSelected = options.onPointingSpotSelected;
     this.loadGltfFn = options.loadGltfFn;
+    this.showOpportunityBox = Boolean(options.showOpportunityBox);
 
     this.canvas = document.createElement('canvas');
     this.canvas.className = 'mirror-3d-canvas';
     this.canvas.setAttribute('aria-label', '3D Concept Viewport');
     this.canvas.style.pointerEvents = 'auto';
 
-    // Visual Opportunity dashed bounding box & concept badge (single owner across Public Web Mode)
+    // Visual Opportunity bounding box (hidden by default) & detached top-right concept badge
     this.opportunityBoxEl = document.createElement('div');
     this.opportunityBoxEl.className = 'opportunity-box is-hidden';
     this.opportunityBoxEl.setAttribute('aria-hidden', 'true');
 
     this.opportunityBadgeEl = document.createElement('div');
-    this.opportunityBadgeEl.className = 'opportunity-badge';
+    this.opportunityBadgeEl.className = 'opportunity-badge is-hidden';
     this.opportunityBadgeEl.setAttribute('data-testid', 'opportunity-badge');
     this.opportunityBadgeEl.textContent = '';
 
-    this.opportunityBoxEl.appendChild(this.opportunityBadgeEl);
     this.container.appendChild(this.canvas);
     this.container.appendChild(this.opportunityBoxEl);
+    this.container.appendChild(this.opportunityBadgeEl);
 
     if (options.catalog) {
       this.setCatalog(options.catalog);
@@ -297,7 +299,8 @@ export class MirrorScene3D {
         this.scene.add(this.activeAnchorGroup);
 
         this.camera = new THREE.PerspectiveCamera(42, 16 / 10, 0.1, 100);
-        this.camera.position.set(0, 0.35, 4.6);
+        this.camera.position.set(0, 0, 4.6);
+        this.camera.lookAt(0, 0, 0);
 
         // Key + Rim + Ambient lighting
         const ambient = new THREE.AmbientLight(0xffffff, 1.05);
@@ -399,12 +402,18 @@ export class MirrorScene3D {
     }
   }
 
+  setOpportunityBoxVisible(visible: boolean): void {
+    this.showOpportunityBox = Boolean(visible);
+    this.updateOpportunityOverlay();
+  }
+
   resetView(): void {
     if (this.camera) {
-      this.camera.position.set(0, 0.3, 4.4);
+      this.camera.position.set(0, 0, 4.6);
       this.camera.lookAt(0, 0, 0);
     }
     if (this.controls) {
+      this.controls.target.set(0, 0, 0);
       this.controls.reset();
     }
   }
@@ -438,12 +447,8 @@ export class MirrorScene3D {
    */
   syncVisualOpportunity(
     opp: BackendVisualOpportunity | null,
-    anchorMode?: SceneAnchorMode
+    _anchorMode?: SceneAnchorMode
   ): void {
-    const modeChanged = anchorMode !== undefined && anchorMode !== this.liveAnchorMode;
-    if (anchorMode !== undefined) {
-      this.liveAnchorMode = anchorMode;
-    }
     this.liveOpportunity = opp ? { ...opp } : null;
 
     if (this.activeAnchorGroup && this.activeVisualId) {
@@ -452,11 +457,6 @@ export class MirrorScene3D {
       const s = Math.max(0.4, Math.min(2.0, this.activeSpatial?.scale ?? 1.0));
       this.activeAnchorGroup.position.copy(worldPos);
       this.activeAnchorGroup.scale.setScalar(s);
-
-      if (modeChanged && this.controls) {
-        this.controls.target.copy(worldPos);
-        this.controls.update();
-      }
     }
 
     this.updateOpportunityOverlay();
@@ -527,7 +527,9 @@ export class MirrorScene3D {
     this.activeAnimation = null;
     this.activeIsSteelBall = false;
     this.opportunityBoxEl.classList.add('is-hidden');
+    this.opportunityBoxEl.setAttribute('aria-hidden', 'true');
     this.opportunityBadgeEl.textContent = '';
+    this.opportunityBadgeEl.classList.add('is-hidden');
   }
 
   private clearCurrentObject(): void {
@@ -756,12 +758,14 @@ export class MirrorScene3D {
     const dist = 4.6;
     const halfH = Math.tan(fovRad / 2) * dist;
     const halfW = halfH * aspect;
-    const wx = (nx - 0.5) * 2 * halfW * 0.78;
-    const wy = (0.5 - ny) * 2 * halfH * 0.72 + 0.15;
+    const clampedNx = Math.max(0.05, Math.min(0.95, nx));
+    const clampedNy = Math.max(0.05, Math.min(0.95, ny));
+    const wx = (clampedNx - 0.5) * 2 * halfW;
+    const wy = (0.5 - clampedNy) * 2 * halfH;
     return new THREE.Vector3(wx, wy, 0);
   }
 
-  private applySpatialTransform(updateControlsTarget = true): void {
+  private applySpatialTransform(_updateControlsTarget = true): void {
     const [nx, ny] = this.getEffectiveNormalizedCenter();
     const worldPos = this.normalizedToWorld(nx, ny);
     const s = Math.max(0.4, Math.min(2.0, this.activeSpatial?.scale ?? 1.0));
@@ -776,11 +780,6 @@ export class MirrorScene3D {
       this.activeObjectWrapper.position.copy(worldPos);
       this.activeObjectWrapper.scale.setScalar(s);
       this.animationEngine.registerBasePose(this.activeVisualId, this.activeObjectWrapper);
-    }
-
-    if (updateControlsTarget && this.controls) {
-      this.controls.target.copy(worldPos);
-      this.controls.update();
     }
   }
 
@@ -886,18 +885,22 @@ export class MirrorScene3D {
   private updateOpportunityOverlay(): void {
     if (!this.activeConcept) {
       this.opportunityBoxEl.classList.add('is-hidden');
+      this.opportunityBoxEl.setAttribute('aria-hidden', 'true');
       this.opportunityBadgeEl.textContent = '';
+      this.opportunityBadgeEl.classList.add('is-hidden');
       return;
     }
 
     const { x, y, w, h } = this.getOpportunityBoxRect();
-    this.opportunityBoxEl.classList.remove('is-hidden');
     this.opportunityBoxEl.style.left = `${x}px`;
     this.opportunityBoxEl.style.top = `${y}px`;
     this.opportunityBoxEl.style.width = `${w}px`;
     this.opportunityBoxEl.style.height = `${h}px`;
+    this.opportunityBoxEl.classList.toggle('is-hidden', !this.showOpportunityBox);
+    this.opportunityBoxEl.setAttribute('aria-hidden', String(!this.showOpportunityBox));
 
     this.opportunityBadgeEl.textContent = formatConceptBadgeText(this.activeConcept);
+    this.opportunityBadgeEl.classList.remove('is-hidden');
   }
 
   resize(): void {
@@ -936,8 +939,8 @@ export class MirrorScene3D {
     }
     targetCtx.drawImage(this.canvas, 0, 0, width, height);
 
-    // Draw dashed Visual Opportunity box + badge onto snapshot composite
-    if (this.activeConcept) {
+    // Draw dashed Visual Opportunity box + badge onto snapshot composite only when enabled
+    if (this.activeConcept && this.showOpportunityBox) {
       const { x, y, w, h } = this.getOpportunityBoxRect();
       const sx = (x / Math.max(1, this.cssWidth)) * width;
       const sy = (y / Math.max(1, this.cssHeight)) * height;
@@ -1188,5 +1191,6 @@ export class MirrorScene3D {
     this.renderer = null;
     this.canvas.remove();
     this.opportunityBoxEl.remove();
+    this.opportunityBadgeEl.remove();
   }
 }

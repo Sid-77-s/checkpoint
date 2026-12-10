@@ -272,6 +272,7 @@ export async function resolveBackendConnection(
         configuredOrigin: storedOrigin,
       };
     }
+    clearStoredBackendOrigin(storage);
   }
 
   const sameOriginHealth = await probeBackend('', timeoutMs);
@@ -303,6 +304,6 @@ export async function resolveBackendConnection(
     origin: '',
     source: 'none',
     health: null,
-    configuredOrigin: storedOrigin ?? null,
+    configuredOrigin: null,
   };
 }

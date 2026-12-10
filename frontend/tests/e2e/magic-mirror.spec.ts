@@ -424,7 +424,7 @@ test.describe('Magic Mirror Integrated E2E & Compliance Verification', () => {
     gate.assertZeroErrors();
   });
 
-  test('Public Web Mode Desktop (1280x800): Web Edge Engine, MirrorScene3D, Yellow Opportunity Box, Modes & Theme', async ({
+  test('Public Web Mode Desktop (1280x800): Web Edge Engine, MirrorScene3D, Invisible Opportunity Box, Modes & Theme', async ({
     page,
   }) => {
     await page.setViewportSize({ width: 1280, height: 800 });
@@ -462,7 +462,7 @@ test.describe('Magic Mirror Integrated E2E & Compliance Verification', () => {
     await assertMonochromeTheme(page, 'daylight');
     await assertNoHorizontalOverflow(page);
 
-    // 3. Atlas Summon ("saturn") -> yellow .opportunity-box + single opportunity-badge + HUD/Timeline update
+    // 3. Atlas Summon ("saturn") -> hidden .opportunity-box + visible detached opportunity-badge + HUD/Timeline update
     await page.getByTestId('tab-atlas').click();
     const atlasSearch = page.getByTestId('atlas-search');
     await expect(atlasSearch).toBeVisible();
@@ -471,15 +471,14 @@ test.describe('Magic Mirror Integrated E2E & Compliance Verification', () => {
 
     await expect(page.getByTestId('mirror-stage')).toBeVisible();
     const oppBox = page.locator('[data-testid="mirror-stage"] .opportunity-box');
-    await expect(oppBox).toBeVisible();
-    await expect(oppBox).not.toHaveClass(/is-hidden/);
+    await expect(oppBox).toBeHidden();
+    await expect(oppBox).toHaveClass(/is-hidden/);
+    await expect(oppBox).toHaveAttribute('aria-hidden', 'true');
     const oppBadge = page.getByTestId('opportunity-badge');
     await expect(oppBadge).toHaveCount(1);
+    await expect(page.locator('[data-testid="mirror-stage"] > [data-testid="opportunity-badge"]')).toHaveCount(1);
     await expect(oppBadge).toBeVisible();
     await expect(oppBadge).toContainText(/saturn/i);
-
-    const daylightBorder = await oppBox.evaluate((el) => getComputedStyle(el).borderTopColor);
-    expect(daylightBorder).toBe('rgb(234, 179, 8)');
 
     await expect(page.getByTestId('hud-action')).toHaveText(/CREATE/i);
     await expect(page.getByTestId('hud-concept')).toContainText(/saturn/i);
@@ -554,8 +553,9 @@ test.describe('Magic Mirror Integrated E2E & Compliance Verification', () => {
 
     await page.getByTestId('theme-toggle').click();
     await assertMonochromeTheme(page, 'chalkboard');
-    const chalkBorder = await oppBox.evaluate((el) => getComputedStyle(el).borderTopColor);
-    expect(chalkBorder).toBe('rgb(253, 224, 71)');
+    await expect(oppBox).toBeHidden();
+    await expect(oppBox).toHaveClass(/is-hidden/);
+    await expect(oppBadge).toBeVisible();
 
     await page.getByTestId('theme-toggle').click();
     await assertMonochromeTheme(page, 'daylight');
@@ -566,6 +566,8 @@ test.describe('Magic Mirror Integrated E2E & Compliance Verification', () => {
 
     await page.getByTestId('mirror-clear-3d').click();
     await expect(oppBox).toHaveClass(/is-hidden/);
+    await expect(oppBadge).toBeHidden();
+    await expect(oppBadge).toHaveClass(/is-hidden/);
     await expect(page.getByTestId('hud-action')).toHaveText(/REMOVE/i);
     await expect(page.getByTestId('hud-concept')).toHaveText('—');
     await expect(page.getByTestId('hud-anchor')).toHaveText('none');
@@ -625,8 +627,10 @@ test.describe('Magic Mirror Integrated E2E & Compliance Verification', () => {
     await page.getByRole('button', { name: /summon to mirror/i }).first().click();
     await expect(page.getByTestId('mirror-stage')).toBeVisible();
     await expect(page.getByTestId('hud-concept')).toContainText(/atom/i);
-    await expect(page.locator('[data-testid="mirror-stage"] .opportunity-box')).toBeVisible();
+    await expect(page.locator('[data-testid="mirror-stage"] .opportunity-box')).toBeHidden();
+    await expect(page.locator('[data-testid="mirror-stage"] .opportunity-box')).toHaveClass(/is-hidden/);
     await expect(page.getByTestId('opportunity-badge')).toHaveCount(1);
+    await expect(page.getByTestId('opportunity-badge')).toBeVisible();
     await expect(page.getByTestId('opportunity-badge')).toContainText(/atom/i);
 
     await page.getByTestId('mirror-snapshot-btn').click();
@@ -742,7 +746,8 @@ test.describe('Magic Mirror Integrated E2E & Compliance Verification', () => {
     await expect(page.getByTestId('hud-action')).toHaveText(/CREATE/i);
     await expect(page.getByTestId('hud-concept')).toContainText(/apple/i);
     await expect(page.getByTestId('hud-intent')).toContainText(/demonstrating/i);
-    await expect(oppBox).not.toHaveClass(/is-hidden/);
+    await expect(oppBox).toBeHidden();
+    await expect(oppBox).toHaveClass(/is-hidden/);
     await expect(oppBadge).toBeVisible();
     await expect(oppBadge).toContainText(/apple/i);
     await expect(page.locator('[data-role="timeline-list"]')).toContainText(/Show me a red apple/i);

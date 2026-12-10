@@ -914,12 +914,13 @@ def _draw_visual_opportunity(
     asset_store: Optional[ConceptAssetStore] = None,
     anchor_target: Optional[str] = None,
     anchor_bbox: Optional[tuple] = None,
+    show_box: bool = False,
 ) -> None:
     """
     Renders the active visual opportunity:
     - Real-time 3D polygonal model rendered directly on the frame with turntable rotation if available
     - Proportional 2D fallback image if only 2D is available
-    - High-contrast concept label badge and dashed framing border
+    - High-contrast concept label badge (and optional dashed framing border when show_box=True)
     """
     opp = getattr(scene_state, "visual_opportunity", None) if scene_state else None
     has_opp = opp is not None and getattr(opp, "available", False)
@@ -988,13 +989,14 @@ def _draw_visual_opportunity(
             )
         except Exception as exc:
             logger.warning("3D render error for '%s': %s", active_concept, exc)
-        # 2. Draw border and high-contrast concept badge (clamped safely to frame bounds)
+        # 2. Draw optional border and high-contrast concept badge (clamped safely to frame bounds)
         fh, fw = frame.shape[:2]
         x1 = max(0, min(fw - 1, int(round(target_bbox[0] * fw))))
         y1 = max(0, min(fh - 1, int(round(target_bbox[1] * fh))))
         x2 = max(x1 + 10, min(fw, int(round(target_bbox[2] * fw))))
         y2 = max(y1 + 10, min(fh, int(round(target_bbox[3] * fh))))
-        _draw_dashed_rect(frame, (x1, y1), (x2, y2), _C_BORDER, thickness=2, dash_length=15)
+        if show_box:
+            _draw_dashed_rect(frame, (x1, y1), (x2, y2), _C_BORDER, thickness=2, dash_length=15)
         display_concept = format_concept_label(active_concept)
         box_w = max(10, x2 - x1)
         clipped_label = clip_text_to_width(display_concept, max(30, box_w - 12), scale=_FS_LABEL, thickness=_FT)
@@ -1004,15 +1006,18 @@ def _draw_visual_opportunity(
         badge_x2 = min(fw, badge_x1 + tw + 12)
         badge_y2 = max(badge_y1 + 1, y1)
         cv2.rectangle(frame, (badge_x1, badge_y1), (badge_x2, badge_y2), (20, 20, 20), -1)
-        cv2.rectangle(frame, (badge_x1, badge_y1), (badge_x2, badge_y2), _C_BORDER, 1)
+        badge_outline = _C_BORDER if show_box else (60, 60, 60)
+        badge_text_color = _C_BORDER if show_box else (240, 240, 240)
+        cv2.rectangle(frame, (badge_x1, badge_y1), (badge_x2, badge_y2), badge_outline, 1)
         text_y = max(th + 2, y1 - 4)
-        cv2.putText(frame, clipped_label, (badge_x1 + 6, text_y), _FONT, _FS_LABEL, _C_BORDER, _FT, _LT)
+        cv2.putText(frame, clipped_label, (badge_x1 + 6, text_y), _FONT, _FS_LABEL, badge_text_color, _FT, _LT)
     elif has_content:
         render_box_and_asset(
             frame,
             bbox=target_bbox,
             concept_label=active_concept,
             asset=asset,
+            show_box=show_box,
         )
     elif has_opp:
         render_box_and_asset(
@@ -1020,6 +1025,7 @@ def _draw_visual_opportunity(
             bbox=target_bbox,
             concept_label=active_concept,
             asset=None,
+            show_box=show_box,
         )
 
     if trace:

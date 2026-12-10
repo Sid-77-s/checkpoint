@@ -12,7 +12,11 @@ import {
 } from '../../src/audio/webAudioVad.js';
 import {
   OpportunitySmoother,
+  POINTING_RAY_DISTANCE,
+  WebVisionEngine,
+  analyzeHandLandmarks,
   clampNormalizedSpot,
+  type HandLandmarkPoint,
 } from '../../src/vision/webVisionEngine.js';
 import {
   BrowserWebBridge,
@@ -598,6 +602,125 @@ describe('Magic Mirror Public Web Mode Verification (M5)', () => {
       assert.equal(clampNormalizedSpot(Number.NaN), 0.5);
       assert.equal(clampNormalizedSpot(Number.POSITIVE_INFINITY), 0.5);
     });
+
+    function makeHandLandmarks(opts: {
+      wrist: [number, number];
+      indexMcp: [number, number];
+      indexTip: [number, number];
+      middleMcp: [number, number];
+      middleTip: [number, number];
+      ringMcp: [number, number];
+      ringTip: [number, number];
+      pinkyMcp: [number, number];
+      pinkyTip: [number, number];
+    }): HandLandmarkPoint[] {
+      const pts: HandLandmarkPoint[] = Array.from({ length: 21 }, () => ({
+        x: opts.wrist[0],
+        y: opts.wrist[1],
+        z: 0,
+      }));
+      pts[0] = { x: opts.wrist[0], y: opts.wrist[1], z: 0 };
+      pts[5] = { x: opts.indexMcp[0], y: opts.indexMcp[1], z: 0 };
+      pts[8] = { x: opts.indexTip[0], y: opts.indexTip[1], z: 0 };
+      pts[9] = { x: opts.middleMcp[0], y: opts.middleMcp[1], z: 0 };
+      pts[12] = { x: opts.middleTip[0], y: opts.middleTip[1], z: 0 };
+      pts[13] = { x: opts.ringMcp[0], y: opts.ringMcp[1], z: 0 };
+      pts[16] = { x: opts.ringTip[0], y: opts.ringTip[1], z: 0 };
+      pts[17] = { x: opts.pinkyMcp[0], y: opts.pinkyMcp[1], z: 0 };
+      pts[20] = { x: opts.pinkyTip[0], y: opts.pinkyTip[1], z: 0 };
+      return pts;
+    }
+
+    it('analyzeHandLandmarks computes ON_HAND palm center, POINTING_TARGET ray, and multi-hand precedence', () => {
+      // 1. Empty hands
+      const empty = analyzeHandLandmarks([]);
+      assert.equal(empty.detected, false);
+      assert.equal(empty.leftHandGesture, 'none');
+      assert.equal(empty.rightHandGesture, 'none');
+      assert.equal(empty.palmCenter, null);
+      assert.equal(empty.pointingTarget, null);
+
+      // 2. Open hand -> ON_HAND palm center = mean of [0, 5, 9, 13, 17]
+      const openRight = makeHandLandmarks({
+        wrist: [0.40, 0.70],
+        indexMcp: [0.38, 0.55],
+        indexTip: [0.37, 0.35],
+        middleMcp: [0.41, 0.54],
+        middleTip: [0.41, 0.34],
+        ringMcp: [0.44, 0.55],
+        ringTip: [0.44, 0.36],
+        pinkyMcp: [0.47, 0.56],
+        pinkyTip: [0.47, 0.40],
+      });
+      const openRes = analyzeHandLandmarks([openRight], [[{ categoryName: 'Right' }]]);
+      assert.equal(openRes.detected, true);
+      assert.equal(openRes.isPointing, false);
+      assert.equal(openRes.pointingTarget, null);
+      assert.equal(openRes.rightHandGesture, 'raised_hand');
+      assert.equal(openRes.leftHandGesture, 'none');
+      assert.equal(openRes.activeHand, 'Right');
+      assert.ok(openRes.palmCenter);
+      assert.ok(Math.abs(openRes.palmCenter[0] - 0.42) < 1e-6);
+      assert.ok(Math.abs(openRes.palmCenter[1] - 0.58) < 1e-6);
+      assert.ok(openRes.bboxWidth >= 0.16 && openRes.bboxWidth <= 0.34);
+      assert.ok(openRes.bboxHeight >= 0.16 && openRes.bboxHeight <= 0.34);
+
+      // 3. Pointing hand -> POINTING_TARGET ray extended by POINTING_RAY_DISTANCE (0.18), clamped [0.10, 0.90]
+      const pointingLeft = makeHandLandmarks({
+        wrist: [0.20, 0.50],
+        indexMcp: [0.30, 0.50],
+        indexTip: [0.50, 0.50],
+        middleMcp: [0.29, 0.53],
+        middleTip: [0.25, 0.53],
+        ringMcp: [0.29, 0.56],
+        ringTip: [0.24, 0.56],
+        pinkyMcp: [0.28, 0.59],
+        pinkyTip: [0.23, 0.59],
+      });
+      const pointRes = analyzeHandLandmarks([pointingLeft], [[{ categoryName: 'Left' }]]);
+      assert.equal(pointRes.detected, true);
+      assert.equal(pointRes.isPointing, true);
+      assert.equal(pointRes.leftHandGesture, 'pointing');
+      assert.equal(pointRes.rightHandGesture, 'none');
+      assert.ok(pointRes.pointingTarget);
+      assert.ok(Math.abs(pointRes.pointingTarget[0] - (0.50 + POINTING_RAY_DISTANCE)) < 1e-6);
+      assert.ok(Math.abs(pointRes.pointingTarget[1] - 0.50) < 1e-6);
+
+      // Clamping near edge [0.10, 0.90]
+      const edgePoint = makeHandLandmarks({
+        wrist: [0.60, 0.12],
+        indexMcp: [0.70, 0.10],
+        indexTip: [0.86, 0.06],
+        middleMcp: [0.68, 0.14],
+        middleTip: [0.64, 0.14],
+        ringMcp: [0.68, 0.17],
+        ringTip: [0.64, 0.17],
+        pinkyMcp: [0.67, 0.20],
+        pinkyTip: [0.63, 0.20],
+      });
+      const edgeRes = analyzeHandLandmarks([edgePoint], [[{ categoryName: 'Right' }]]);
+      assert.equal(edgeRes.isPointing, true);
+      assert.deepEqual(edgeRes.pointingTarget, [0.90, 0.10]);
+
+      // 4. Multi-hand precedence: pointing Left beats open Right; Right breaks ties within same gesture class
+      const multiPointBeatsOpen = analyzeHandLandmarks(
+        [openRight, pointingLeft],
+        [[{ categoryName: 'Right' }], [{ categoryName: 'Left' }]]
+      );
+      assert.equal(multiPointBeatsOpen.isPointing, true);
+      assert.equal(multiPointBeatsOpen.activeHand, 'Left');
+      assert.equal(multiPointBeatsOpen.leftHandGesture, 'pointing');
+      assert.equal(multiPointBeatsOpen.rightHandGesture, 'raised_hand');
+
+      const multiOpenTieBreaker = analyzeHandLandmarks(
+        [openRight, openRight],
+        [[{ categoryName: 'Left' }], [{ categoryName: 'Right' }]]
+      );
+      assert.equal(multiOpenTieBreaker.isPointing, false);
+      assert.equal(multiOpenTieBreaker.activeHand, 'Right');
+      assert.equal(multiOpenTieBreaker.leftHandGesture, 'raised_hand');
+      assert.equal(multiOpenTieBreaker.rightHandGesture, 'raised_hand');
+    });
   });
 
   describe('RuntimeBridge', () => {
@@ -677,6 +800,57 @@ describe('Magic Mirror Public Web Mode Verification (M5)', () => {
 
       bridge.destroy();
     });
+
+    it('BrowserWebBridge.processUtterance keeps anchorMode in "auto" on implicit live-vision hand anchor and locks "hand" only on explicit command', async () => {
+      const stageEl = new MockElement('div') as unknown as HTMLElement;
+      const pipelines: BackendPipelineEvent[] = [];
+      const bridge = new BrowserWebBridge({
+        stageEl,
+        catalog,
+        autoStartMedia: false,
+        transcribeFn: async () => '',
+        callbacks: {
+          onPipeline: (evt) => pipelines.push(evt),
+        },
+      });
+
+      await bridge.start();
+      const visionEngine = (bridge as unknown as { visionEngine: WebVisionEngine }).visionEngine;
+      assert.ok(visionEngine);
+      assert.equal(visionEngine.getAnchorMode(), 'auto');
+
+      // Inject live vision on_hand while remaining in 'auto' anchor mode
+      visionEngine.injectVisionState({
+        anchor_mode: 'auto',
+        visual_opportunity: {
+          available: true,
+          type: 'on_hand',
+          bbox: [0.30, 0.30, 0.50, 0.50],
+          center: [0.40, 0.40],
+          region_label: 'ON_HAND',
+        },
+      });
+      assert.equal(visionEngine.getAnchorMode(), 'auto');
+
+      // Implicit hand anchor inherited from live vision must NOT lock anchorMode to 'hand'
+      await bridge.sendCommand('Show me a red apple.');
+      const appleEvt = pipelines[pipelines.length - 1];
+      assert.equal(appleEvt.plan.action, 'CREATE');
+      assert.equal(appleEvt.plan.spatial?.anchor_type, 'hand');
+      assert.equal(visionEngine.getAnchorMode(), 'auto');
+
+      // Explicit "on my hand" utterance DOES lock anchorMode to 'hand'
+      await bridge.sendCommand('Show me Saturn on my hand');
+      assert.equal(visionEngine.getAnchorMode(), 'hand');
+
+      // Reset to 'auto' and verify "Steel Ball" explicit hand anchor locks 'hand'
+      await bridge.setAnchor('auto');
+      assert.equal(visionEngine.getAnchorMode(), 'auto');
+      await bridge.sendCommand('Steel Ball');
+      assert.equal(visionEngine.getAnchorMode(), 'hand');
+
+      bridge.destroy();
+    });
   });
 
   describe('MirrorScene3D', () => {
@@ -740,8 +914,9 @@ describe('Magic Mirror Public Web Mode Verification (M5)', () => {
       scene3d.destroy();
     });
 
-    it('syncVisualOpportunity updates .opportunity-box and outer anchor without clobbering AnimationEngine phase', async () => {
-      const container = new MockElement('div') as unknown as HTMLElement;
+    it('syncVisualOpportunity keeps .opportunity-box hidden by default, updates detached badge, keeps controls.target at (0,0,0), and moves anchor without clobbering AnimationEngine phase', async () => {
+      const containerEl = new MockElement('div');
+      const container = containerEl as unknown as HTMLElement;
       const scene3d = new MirrorScene3D(container, {
         catalog,
         loadGltfFn: async () => {
@@ -750,6 +925,36 @@ describe('Magic Mirror Public Web Mode Verification (M5)', () => {
           return g;
         },
       });
+
+      const internal = scene3d as unknown as {
+        animationEngine: {
+          getTrack: (id: string) => { startTimeSec: number; lastT: number; state: string } | null;
+          apply: (id: string, obj: THREE.Object3D, nowSec?: number) => number;
+        };
+        activeObjectWrapper: THREE.Object3D | null;
+        activeAnchorGroup: THREE.Group | null;
+        opportunityBoxEl: MockElement;
+        opportunityBadgeEl: MockElement;
+        controls: { target: THREE.Vector3; update: () => void; reset: () => void } | null;
+      };
+
+      // Detached opportunityBadgeEl starts hidden directly under .mirror-stage (not inside .opportunity-box)
+      assert.equal(internal.opportunityBoxEl.classList.contains('is-hidden'), true);
+      assert.equal(internal.opportunityBoxEl.getAttribute('aria-hidden'), 'true');
+      assert.equal(internal.opportunityBadgeEl.classList.contains('is-hidden'), true);
+      assert.equal(internal.opportunityBadgeEl.parentNode, containerEl);
+      assert.notEqual(internal.opportunityBadgeEl.parentNode, internal.opportunityBoxEl);
+
+      // Attach stub controls to assert controls.target remains fixed at (0,0,0)
+      let controlsUpdateCalls = 0;
+      internal.controls = {
+        target: new THREE.Vector3(0, 0, 0),
+        update: () => {
+          controlsUpdateCalls += 1;
+        },
+        reset: () => {},
+        dispose: () => {},
+      } as unknown as typeof internal.controls;
 
       scene3d.applyVisualPlan({
         event_id: 'evt-saturn',
@@ -774,16 +979,6 @@ describe('Magic Mirror Public Web Mode Verification (M5)', () => {
 
       await new Promise((r) => setTimeout(r, 10));
 
-      const internal = scene3d as unknown as {
-        animationEngine: {
-          getTrack: (id: string) => { startTimeSec: number; lastT: number; state: string } | null;
-          apply: (id: string, obj: THREE.Object3D, nowSec?: number) => number;
-        };
-        activeObjectWrapper: THREE.Object3D | null;
-        activeAnchorGroup: THREE.Group | null;
-        opportunityBoxEl: MockElement;
-      };
-
       const trackBefore = internal.animationEngine.getTrack('vis-saturn');
       assert.ok(trackBefore);
       const startSecBefore = trackBefore.startTimeSec;
@@ -794,26 +989,115 @@ describe('Magic Mirror Public Web Mode Verification (M5)', () => {
       const lastTBefore = trackBefore.lastT;
       assert.ok(lastTBefore > 2.0);
 
-      // Sync visual opportunity at a new position
+      // Sync visual opportunity at nx = 0.70 (right of center)
       scene3d.syncVisualOpportunity(
         {
           available: true,
-          type: 'pointing_target',
+          type: 'on_hand',
           bbox: [0.55, 0.35, 0.85, 0.65],
           center: [0.70, 0.50],
         },
-        'pointing'
+        'hand'
       );
 
-      assert.equal(internal.opportunityBoxEl.classList.contains('is-hidden'), false);
-      assert.notEqual(internal.opportunityBoxEl.style.left, '');
-      assert.notEqual(internal.opportunityBoxEl.style.top, '');
-      assert.ok(internal.activeAnchorGroup!.position.x > 0, 'Expected outer anchor group to shift right');
+      // Box stays invisible by default; detached badge shows concept text
+      assert.equal(internal.opportunityBoxEl.classList.contains('is-hidden'), true);
+      assert.equal(internal.opportunityBoxEl.getAttribute('aria-hidden'), 'true');
+      assert.equal(internal.opportunityBadgeEl.classList.contains('is-hidden'), false);
+      assert.equal(internal.opportunityBadgeEl.textContent, 'Saturn');
+      assert.ok(internal.activeAnchorGroup!.position.x > 0, 'Expected outer anchor group to shift right for nx=0.70');
+
+      // Sync visual opportunity at nx = 0.30 (left of center)
+      scene3d.syncVisualOpportunity(
+        {
+          available: true,
+          type: 'on_hand',
+          bbox: [0.15, 0.35, 0.45, 0.65],
+          center: [0.30, 0.50],
+        },
+        'hand'
+      );
+      assert.ok(internal.activeAnchorGroup!.position.x < 0, 'Expected outer anchor group to shift left for nx=0.30');
+
+      // controls.target remains fixed at (0,0,0) and controls.update() was never called during sync/applySpatialTransform
+      assert.equal(internal.controls.target.x, 0);
+      assert.equal(internal.controls.target.y, 0);
+      assert.equal(internal.controls.target.z, 0);
+      assert.equal(controlsUpdateCalls, 0);
 
       const trackAfter = internal.animationEngine.getTrack('vis-saturn');
       assert.equal(trackAfter?.startTimeSec, startSecBefore);
       assert.equal(trackAfter?.lastT, lastTBefore);
       assert.equal(trackAfter?.state, 'running');
+
+      // Clearing hides detached badge too
+      scene3d.clearActiveVisual();
+      assert.equal(internal.opportunityBadgeEl.classList.contains('is-hidden'), true);
+      assert.equal(internal.opportunityBadgeEl.textContent, '');
+
+      scene3d.destroy();
+    });
+
+    it('drawCompositeTo omits dashed yellow strokeRect and floating bbox badge when showOpportunityBox is false', () => {
+      const container = new MockElement('div') as unknown as HTMLElement;
+      const scene3d = new MirrorScene3D(container, { catalog });
+
+      scene3d.applyVisualPlan({
+        event_id: 'evt-heart',
+        timestamp: 1000,
+        action: 'CREATE',
+        visual_id: 'vis-heart',
+        concept: 'heart',
+        representation: { type: '3d', description: 'heart' },
+        spatial: { anchored: true, anchor_type: 'hand', anchor_id: 'hand', position: [0.6, 0.5, 0] },
+        animation: null,
+        reason: 'Created',
+      });
+
+      const makeMockCtx = () => {
+        const calls = { drawImage: 0, strokeRect: 0, fillRect: 0, fillText: 0, lineDash: [] as number[][] };
+        const ctx = {
+          save: () => {},
+          restore: () => {},
+          drawImage: () => {
+            calls.drawImage += 1;
+          },
+          setLineDash: (d: number[]) => {
+            calls.lineDash.push(d);
+          },
+          strokeRect: () => {
+            calls.strokeRect += 1;
+          },
+          fillRect: () => {
+            calls.fillRect += 1;
+          },
+          fillText: () => {
+            calls.fillText += 1;
+          },
+          measureText: (t: string) => ({ width: t.length * 8 }),
+          strokeStyle: '',
+          fillStyle: '',
+          lineWidth: 1,
+          font: '',
+        } as unknown as CanvasRenderingContext2D;
+        return { ctx, calls };
+      };
+
+      const defaultMock = makeMockCtx();
+      scene3d.drawCompositeTo(defaultMock.ctx, 640, 400);
+      assert.equal(defaultMock.calls.drawImage, 1);
+      assert.equal(defaultMock.calls.strokeRect, 0);
+      assert.equal(defaultMock.calls.fillRect, 0);
+      assert.equal(defaultMock.calls.fillText, 0);
+
+      // Opt-in shows dashed box + floating badge on composite
+      scene3d.setOpportunityBoxVisible(true);
+      const optInMock = makeMockCtx();
+      scene3d.drawCompositeTo(optInMock.ctx, 640, 400);
+      assert.equal(optInMock.calls.drawImage, 1);
+      assert.equal(optInMock.calls.strokeRect, 2);
+      assert.equal(optInMock.calls.fillRect, 1);
+      assert.equal(optInMock.calls.fillText, 1);
 
       scene3d.destroy();
     });
@@ -1458,7 +1742,9 @@ describe('Magic Mirror Public Web Mode Verification (M5)', () => {
       assert.equal(hudConcept.textContent, 'apple');
       assert.match(hudIntent.textContent, /^demonstrating/);
       assert.equal(scene3d.activeConcept, 'apple');
-      assert.equal(scene3d.opportunityBoxEl.classList.contains('is-hidden'), false);
+      assert.equal(scene3d.opportunityBoxEl.classList.contains('is-hidden'), true);
+      assert.equal(scene3d.opportunityBadgeEl.classList.contains('is-hidden'), false);
+      assert.equal(scene3d.opportunityBadgeEl.parentNode, stageEl as unknown as MockElement);
       assert.equal(scene3d.opportunityBadgeEl.textContent, 'Apple');
       assert.ok(telemetries.length >= 1);
 

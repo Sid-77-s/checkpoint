@@ -343,9 +343,12 @@ def test_mjpeg_cadence_and_box_smoothness_under_async_perception(tmp_path):
                 t_recv = time.perf_counter()
                 bgr = cv2.imdecode(np.frombuffer(jpg, np.uint8), cv2.IMREAD_COLOR)
                 assert bgr is not None
-                # Yellow dashed border: BGR (0, 220, 220)
+                # Invisible-box mode: zero dashed-box yellow (0, 220, 220) pixels
                 yellow_mask = (bgr[:, :, 0] < 80) & (bgr[:, :, 1] > 175) & (bgr[:, :, 2] > 175)
-                ys, xs = np.where(yellow_mask)
+                assert int(np.count_nonzero(yellow_mask)) == 0, "Unexpected yellow dashed-box pixels in invisible-box mode"
+                # Track rendered 3D Heart red pixels for smooth progression
+                red_mask = (bgr[:, :, 2] > 155) & (bgr[:, :, 0] < 100)
+                ys, xs = np.where(red_mask)
                 if xs.size >= 10:
                     timestamps.append(t_recv)
                     box_x_centers.append(float((xs.min() + xs.max()) * 0.5))
@@ -468,10 +471,25 @@ def test_streamed_video_overlay_purity_no_opencv_hud(tmp_path):
             diff_tr = np.abs(top_right.astype(np.int16) - np.array(bg_color, dtype=np.int16))
             assert float(diff_tr.max()) < 10.0, "Unexpected pixels outside bbox in top-right HUD zone"
 
-            # Yellow dashed border & 3D render must appear around bbox [192..416, 120..360]
-            box_roi = bgr[85:370, 180:430]
-            yellow = (box_roi[:, :, 0] < 80) & (box_roi[:, :, 1] > 170) & (box_roi[:, :, 2] > 170)
-            assert int(np.count_nonzero(yellow)) > 50, "Expected yellow Visual Opportunity border inside ROI"
+            # Rendered 3D Saturn pixels inside bbox [192..416, 120..360] must differ from bg_color
+            box_roi = bgr[120:360, 192:416]
+            diff_roi = np.abs(box_roi.astype(np.int16) - np.array(bg_color, dtype=np.int16))
+            assert int(np.count_nonzero(diff_roi.max(axis=2) > 25)) > 150, (
+                "Expected rendered 3D Saturn pixels inside ROI"
+            )
+
+            # Assert zero (0, 220, 220) dashed-box yellow pixels along the bbox perimeter edges
+            perim_strips = (
+                bgr[118:123, 192:416],  # top edge
+                bgr[358:363, 192:416],  # bottom edge
+                bgr[120:360, 190:195],  # left edge
+                bgr[120:360, 414:419],  # right edge
+            )
+            perim_yellow = sum(
+                int(np.count_nonzero((s[:, :, 0] < 80) & (s[:, :, 1] > 175) & (s[:, :, 2] > 175)))
+                for s in perim_strips
+            )
+            assert perim_yellow == 0, f"Unexpected yellow dashed-box perimeter pixels ({perim_yellow})"
     finally:
         session.stop()
         srv.shutdown()
